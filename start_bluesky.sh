@@ -1,8 +1,8 @@
 #!/bin/bash
-# Start an interactive Bluesky session for 6-ID-B.
+# Start an interactive Bluesky session for My Instrument.
 # Usage: ./start_bluesky.sh
 
-CONDA_ENV="6idb-bits"
+CONDA_ENV="myinst-bits"
 
 # Activate conda.  Works even when conda is not on PATH (e.g. a tcsh login
 # shell that never ran `conda init`): fall back to the known installations.
@@ -30,5 +30,5 @@ if [ "${CONDA_DEFAULT_ENV}" != "${CONDA_ENV}" ]; then
     exit 1
 fi
 
-echo "Starting Bluesky session for 6-ID-B (env: ${CONDA_ENV}) ..."
-ipython -i -c "from id6_b.startup import *"
+echo "Starting Bluesky session for My Instrument (env: ${CONDA_ENV}) ..."
+ipython -i -c "from my_instrument.startup import *"

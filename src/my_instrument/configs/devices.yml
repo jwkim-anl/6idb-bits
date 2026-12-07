@@ -1,0 +1,148 @@
+# Guarneri-style device YAML configuration
+#
+# The top-level key is the Python class (or creator function); each list entry
+# is one device's constructor keyword arguments.  make_devices() in startup.py
+# builds them all and registers them in oregistry, so they are available by
+# name in the session.
+#
+# This file is the GENERAL TEMPLATE.  Everything active below is simulated, so
+# a fresh checkout starts and scans with no IOCs at all.  The commented
+# entries show how each kind of real hardware is declared -- replace the
+# "IOC:" prefixes with your beamline's and uncomment what you have.
+#
+# Labels that mean something to this package:
+#   "baseline"   read at the start and end of every run (only if it connects;
+#                see utils/device_loader.py)
+#   "detector"   offered by counters() (a scaler is found by "scaler" instead)
+#   "detectors"  listed in the GUI's Detectors tab for Kind editing -- give a
+#                detector both labels
+#   "scaler"     a ScalerCH-style counter (counters() treats it specially)
+#   "diffractometer", "hklpy2"
+#                an hklpy2 diffractometer, for the HKL tab and the console API
+
+# --- Simulated devices: always available --------------------------------
+apsbits.utils.sim_creator.predefined_device:
+- { creator: ophyd.sim.motor, name: sim_motor }
+- { creator: ophyd.sim.noisy_det, name: sim_det }
+
+# A simulated point detector with the counters() interface: a Gaussian peak
+# in sim_motor at 0, plus a background.  Unlike sim_det it works with the
+# local_scans plans (it has preset_monitor) and appears in counters() and the
+# GUI's Scan and Detectors tabs.
+my_instrument.devices.sim_counter.SimCounter:
+- name: sim_counter
+  motor_name: sim_motor
+  labels: ["detector", "detectors", "simulator"]
+
+apstools.devices.SimulatedApsPssShutterWithStatus:
+- name: shutter
+  labels: [ "shutters", "baseline" ]
+
+# Simulated six-circle (E6C) diffractometer on soft motors, for the HKL tab,
+# the hklpy2 console API (wh, ca, br, setor0, ...) and the MCP server.
+# sim_creator is hklpy2.creator plus _TargetsFollowMotorsMixin
+# (devices/diffractometer.py), so a scan of psic_sim.h holds k and l where the
+# motors are.  Keep the name: the HKL tab and the MCP allow-list know it.
+my_instrument.devices.diffractometer.sim_creator:
+- name: psic_sim
+  geometry: E6C
+  labels: [ "diffractometer", "hklpy2" ]
+  reals: [ "mu", "eta", "chi", "phi", "nu", "delta" ]
+
+# --- APS machine status (read-only, every APS beamline) -----------------
+my_instrument.devices.aps_status.StatusAPS:
+- name: status_aps
+  prefix: ""
+  labels: ["source", "status", "baseline"]
+
+# --- Examples for real hardware: uncomment and edit ----------------------
+
+# Scaler: LocalScalerCH adds preset_monitor / monitor selection to ScalerCH.
+# counters() and the Scan tab use it for "time per point" and monitor counts.
+# my_instrument.devices.scaler.LocalScalerCH:
+# - name: scaler
+#   prefix: "IOC:scaler1"
+#   labels: ["scaler", "detectors", "baseline"]
+
+# Motor bundles: plain motor records under one prefix.  A per-axis "class:"
+# hook takes any positioner, e.g. a slit's IOC-computed centre/size:
+# apstools.devices.mb_creator:
+# - name: sample
+#   prefix: "IOC:"
+#   labels: ["motor_device", "baseline"]
+#   motors:
+#     x: "m1"
+#     y: "m2"
+#     z: "m3"
+# - name: slit1
+#   prefix: "IOC:"
+#   labels: ["slits", "baseline"]
+#   motors:
+#     top: "m11"
+#     bot: "m12"
+#     out: "m13"
+#     inb: "m14"
+#     vcen: &slit1_vcen
+#       class: "apstools.devices.PVPositionerSoftDoneWithStop"
+#       prefix: "Slit1"
+#       readback_pv: "Vt2.D"
+#       setpoint_pv: "Vcenter.VAL"
+#       tolerance: 0.003
+#     vsize:
+#       <<: *slit1_vcen
+#       readback_pv: "Vt2.C"
+#       setpoint_pv: "Vsize.VAL"
+
+# Filter bank (APS filter IOC): transmission readback/setpoint.  Name it
+# "filters" and automatic attenuation (attenuation_setup) will find it.
+# my_instrument.devices.filters.FilterBank:
+# - name: filters
+#   prefix: "IOC:filter:"
+#   labels: ["filters", "baseline"]
+
+# Keithley 2400 source meter.  Good as a counters "extra device".
+# my_instrument.devices.keithley.Keithley2400:
+# - name: keithley2400
+#   prefix: "IOC:K24K:"
+#   labels: ["keithley"]
+
+# Lakeshore 340 temperature controller.
+# apstools.devices.LakeShore340Device:
+# - name: lakeshore340
+#   prefix: "IOC:LS340:"
+#   labels: ["temperature", "baseline"]
+
+# Real six-circle diffractometer.  Edit the motor numbers and monochromator
+# PVs in devices/diffractometer.py first (they are the original beamline's).
+# Named "psic" so the HKL tab, the MCP server and the hklpy2 console API pick
+# it up; with it present, it becomes the current diffractometer.
+# my_instrument.devices.diffractometer.PsicDiffractometer:
+# - name: psic
+#   prefix: "IOC:"
+#   labels: [ "diffractometer", "hklpy2", "baseline" ]
+#
+# The psi and q engines on the same real motors, for the psi and 2theta
+# readouts in wh() and the HKL tab.  Without them those readouts are omitted.
+# hklpy2.creator:
+# - name: psic_psi
+#   geometry: E6C
+#   solver_kwargs: { engine: psi }
+#   labels: [ "diffractometer", "hklpy2" ]
+#   prefix: "IOC:"
+#   beam_kwargs:
+#     class: hklpy2.incident.EpicsMonochromatorRO
+#     prefix: "MONO:"
+#     pv_energy: "BraggERdbkAO"          # keV readback
+#     pv_wavelength: "BraggLambdaRdbkAO" # angstrom readback
+#   reals: { mu: m1, eta: m2, chi: m3, phi: m4, nu: m5, delta: m6 }
+# - name: psic_q
+#   geometry: E6C
+#   solver_kwargs: { engine: q2 }
+#   labels: [ "diffractometer", "hklpy2" ]
+#   prefix: "IOC:"
+#   beam_kwargs:
+#     class: hklpy2.incident.EpicsMonochromatorRO
+#     prefix: "MONO:"
+#     pv_energy: "BraggERdbkAO"          # keV readback
+#     pv_wavelength: "BraggLambdaRdbkAO" # angstrom readback
+#   reals: { mu: m1, eta: m2, chi: m3, phi: m4, nu: m5, delta: m6 }

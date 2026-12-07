@@ -1,128 +1,114 @@
-# BITS Starter
+# BITS instrument template — Qt GUI and MCP server
 
-Instrument Github Repository to be used with BITS structure at the APS
+A general starting point for an APS beamline's Bluesky session, built on
+[BITS](https://BCDA-APS.github.io/BITS/). It came out of the 6-ID-B
+instrument package with that station's hardware and procedures taken out. What
+is left is the framework every beamline can use:
 
+- **Console session** — `local_scans` plans (`count`, `ascan`, `lup`,
+  `grid_scan`, `rel_grid_scan`, `mv`, `mvr`) that write NeXus and SPEC files,
+  `counters()` for picking detectors and the monitor, `experiment_setup()`,
+  peak alignment (`cen`, `com`, `maxi`, `mini`), automatic attenuation, and a
+  per-device connect step, so one dead IOC does not break every scan.
+- **hklpy2 diffractometer support** — spec-like console commands (`wh`, `ca`,
+  `br`, `setor0`, `compute_UB`, ...) and save/restore of orientation files.
+- **Qt GUI** (`myinst-gui`) — Session, Agent, Scan, Macro, Scan plot, HKL,
+  Detectors and Devices tabs above an embedded IPython console.
+- **MCP server** (`myinst-mcp`) — lets an LLM client set up an orientation and
+  *request* moves and scans. Each request waits for a person to approve it in
+  the GUI's Agent tab.
 
-## Installing your own BITS instrument
+Out of the box everything runs on **simulated devices**: `sim_motor`,
+`sim_counter` (a simulated point detector with the `counters` interface) and
+`psic_sim` (a simulated six-circle diffractometer). A fresh checkout starts,
+scans and fits peaks with no IOCs at all.
 
-```bash
-export ENV_NAME=6idb-bits
-conda create -y -n $ENV_NAME python=3.11 hkl pyepics
-conda activate $ENV_NAME
-pip install apsbits
-```
+## Setting it up for a beamline
 
+1. **Rename the package** to your beamline's names (package, short tag,
+   title). The script edits every tracked file and moves the package
+   directories; nothing is committed until you do it:
 
-## Creating a New Instrument
-Using 6-ID-B (`id6_b`) as an example:
+   ```bash
+   python scripts/rename_instrument.py --package id4_b --tag id4b --title "4-ID-B"
+   git diff --stat
+   ```
 
-```bash
-export YOUR_INSTRUMENT_NAME=id6_b
-create-bits $YOUR_INSTRUMENT_NAME
-pip install -e .[all]
-```
+2. **Create the environment and install.** The start scripts expect an
+   environment named `<tag>-bits`:
 
+   ```bash
+   conda create -y -n myinst-bits python=3.11 hkl pyepics
+   conda activate myinst-bits
+   pip install -e ".[all,mcp]"
+   ```
 
-## IPython console Start
+3. **Edit `src/my_instrument/configs/iconfig.yml`**: `DATABROKER_CATALOG`
+   (the default, `temporalcat`, is an in-memory catalog that keeps nothing),
+   `beamline_id` and `instrument_name` under `RUN_ENGINE`, and the GUI's
+   `AUTO_SETUP` defaults.
 
-Activate the conda environment:
+4. **Declare your hardware in `src/my_instrument/configs/devices.yml`.** The
+   commented entries show a scaler, motor bundles, slits with IOC-computed
+   axes, a filter bank, a source meter, a temperature controller, and a real
+   six-circle diffractometer with its psi and q engines. Replace each
+   `IOC:` prefix with yours and uncomment what you have.
 
-```bash
-conda activate 6idb-bits
-```
+5. If you enable the real diffractometer (`psic`), first edit the motor
+   numbers and monochromator PVs in `devices/diffractometer.py`.
 
-To start the bluesky instrument session in an ipython execute the next command in a terminal:
-
-```bash
-ipython -i -c "from id6_b.startup import *"
-```
-
-## Jupyter Notebook Start
-Start JupyterLab, a Jupyter notebook server, or a notebook, VSCode.
-
-## Starting the BITS Package
-
-```py
-from id6_b.startup import *
-```
-
-## Run Sim Plan Demo
-
-To run some simulated plans that ensure the installation worked as expected
-please run the next commands inside an ipython session or a jupyter notebook
-after starting the data acquisition:
-
-```py
-from id6_b.plans.sim_plans import *
-RE(sim_print_plan())
-RE(sim_count_plan())
-RE(sim_rel_scan_plan())
-```
-
-## Configuration files
-
-The files that can be configured to adhere to your preferences are:
-
-- `configs/iconfig.yml` - configuration for data collection
-- `configs/logging.yml` - configuration for session logging to console and/or files
-- `qserver/qs-config.yml`    - contains all configuration of the QS host process. See the [documentation](https://blueskyproject.io/bluesky-queueserver/manager_config.html) for more details of the configuration.
-
-## queueserver
-
-The queueserver has a host process that manages a RunEngine. Client sessions
-will interact with that host process.
-
-### Run a queueserver host process
-
-Install screen
+## Running
 
 ```bash
-sudo apt install screen
+conda activate myinst-bits
+myinst-gui                                  # Qt window with an IPython console
+ipython -i -c "from my_instrument.startup import *"   # console only
+./start_bluesky.sh                          # the same, activating the env first
 ```
 
-Use the queueserver host management script to start the QS host process.  The
-`restart` option stops the server (if it is running) and then starts it.  This is
-the usual way to (re)start the QS host process. Using `restart`, the process
-runs in the background.
+A first session, from the console:
+
+```python
+experiment_setup("/path/to/data", sample="test", base_name="scan")
+counters()                                 # pick sim_counter's "Peak"
+RE(ascan(sim_motor, -2, 2, 41, 0.1))
+RE(cen())                                  # move sim_motor to the peak
+RE(mv(psic_sim.h, 1, psic_sim.k, 0, psic_sim.l, 0))
+wh
+```
+
+## MCP server
+
+Start the GUI first. It writes `.myinst-gui-kernel.json` into its working
+directory, and the server finds the session through that file. The server
+talks over stdio, so a client launches it, for example in `~/.claude.json`:
+
+```json
+"myinst-hkl": {
+  "type": "stdio",
+  "command": "/path/to/conda/envs/myinst-bits/bin/myinst-mcp",
+  "args": ["--connection-file", "/path/to/session/.myinst-gui-kernel.json"]
+}
+```
+
+From another machine, run the same command through `ssh -T user@host ...`
+rather than tunnelling the kernel's ports. Behind SSH, authentication stays in
+front of the process. With a raw kernel connection, a client bypasses the
+approval gate entirely.
+
+## Queue server
 
 ```bash
-./src/YOUR_INSTRUMENT_NAME_qserver/qs_host.sh restart
+./src/my_instrument_qserver/qs_host.sh restart   # start or restart in screen
+./src/my_instrument_qserver/qs_host.sh status
+queue-monitor &                                  # client GUI
 ```
 
-### Run a queueserver client GUI
-
-To run the gui client for the queueserver you can use the next command inside the terminal:
+## Development
 
 ```bash
-queue-monitor &
+pytest
+pre-commit run --all-files
 ```
 
-### Shell script explained
-
-A [shell script](https://github.com/BCDA-APS/BITS/blob/main/src/apsbits/demo_qserver/qs_host.sh) (`./src/YOUR_INSTRUMENT_NAME_qserver/qs_host.sh`) starts the QS host process. Below
-are all the command options, and what they do.
-
-```bash
-(BITS_env) $ ./src/YOUR_INSTRUMENT_NAME_qserver/qs_host.sh help
-Usage: qs_host.sh {start|stop|restart|status|checkup|console|run} [NAME]
-
-    COMMANDS
-        console   attach to process console if process is running in screen
-        checkup   check that process is running, restart if not
-        restart   restart process
-        run       run process in console (not screen)
-        start     start process
-        status    report if process is running
-        stop      stop process
-
-    OPTIONAL TERMS
-        NAME      name of process (default: bluesky_queueserver-)
-```
-
-Alternatively, run the QS host's startup command directly within the `./qserver/`
-subdirectory.
-
-```bash
-cd ./qserver
-start-re-manager --config=./qs-config.yml
-```
+`CLAUDE.md` describes the architecture in detail.

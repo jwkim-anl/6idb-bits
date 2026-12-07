@@ -3,9 +3,9 @@ requires = [ "setuptools>=77.0", "setuptools_scm[toml]>=8.0",]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "polar-bits"
+name = "myinst-bits"
 version = "0.0.1"
-description = "BITS Instrument Package"
+description = "BITS instrument package with a Qt GUI and an MCP server (general template)"
 readme = "README.md"
 requires-python = ">=3.11"
 keywords = []
@@ -52,24 +52,20 @@ target-version = "py311"
 
 [project.optional-dependencies]
 dev = [ "build", "isort", "mypy", "pre-commit", "pytest", "ruff",]
-# 3D diffractometer view in the GUI's HKL tab.  Optional: the GUI runs without
-# it and the panel shows an install hint instead.
-gui3d = [ "vtk<9.4.0", "pyvista", "pyvistaqt",]
-# The `id6b-mcp` server, which lets an LLM set up the simulated diffractometer
+# The `myinst-mcp` server, which lets an LLM set up the simulated diffractometer
 # in a running GUI session.  Optional: only server.py imports the SDK, so the
 # GUI and the kernel-side dispatcher work without it.
 mcp = [ "mcp",]
 doc = [ "babel", "ipykernel", "jinja2", "markupsafe", "myst_parser", "nbsphinx", "pydata-sphinx-theme", "pygments-ipython-console", "pygments", "sphinx-design", "sphinx-tabs", "sphinx",]
-all = [ "polar-bits[dev,doc]",]
+all = [ "myinst-bits[dev,doc]",]
 
 [project.gui-scripts]
-id6b-gui = "id6_b.gui.app:main"
+myinst-gui = "my_instrument.gui.app:main"
 
 # Not gui-scripts: this one is a stdio server, and on Windows that section
 # builds a console-less launcher whose stdout goes nowhere.
 [project.scripts]
-id6b-mcp = "id6_b.mcp_server.server:main"
-id6b-flyscan-repair = "id6_b.utils.flyscan_repair:main"
+myinst-mcp = "my_instrument.mcp_server.server:main"
 
 [project.urls]
 Homepage = "https://BCDA-APS.github.io/BITS/"
