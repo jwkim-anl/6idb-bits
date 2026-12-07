@@ -147,9 +147,12 @@ class CountersClass:
         """Return a DataFrame of available plotting channels across all detectors."""
         table = dict(detectors=[], channels=[])
 
-        if len(self._available_scalers) > 0:
-            table["detectors"].append("scalers")
-            table["channels"].append("Time")
+        # Row 0 is always "Time", scalers or not: plotselect() and
+        # select_plot_channels() both treat row 0 as the time monitor, so a
+        # session with no scaler would otherwise have its first real channel
+        # silently swallowed there.
+        table["detectors"].append("scalers")
+        table["channels"].append("Time")
 
         for det in self._available_detectors:
             _options = getattr(det, "plot_options", [])

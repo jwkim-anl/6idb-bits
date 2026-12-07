@@ -174,7 +174,10 @@ def _setup_paths(detectors):
             "The experiment needs to be set up. Please run experiment_setup()."
         )
 
-    _scan_id = _re_module.RE.md["scan_id"] + 1
+    # bluesky bumps the counter as the run opens, which has not happened yet.
+    # A fresh working directory has no counter at all until its first run, so
+    # treat a missing one as 0 -- bluesky does the same.
+    _scan_id = _re_module.RE.md.get("scan_id", 0) + 1
 
     _master_fullpath = HDF1_NAME_FORMAT % (
         str(experiment.experiment_path),

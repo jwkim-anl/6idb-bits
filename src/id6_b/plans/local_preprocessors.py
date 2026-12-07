@@ -82,7 +82,8 @@ def configure_counts_wrapper(plan, detectors, count_time):
                     det.preset_monitor
                 )
                 args += (det.preset_monitor, count_time)
-            yield from mv(*args)
+            if args:  # mv() with nothing to move raises an opaque TypeError
+                yield from mv(*args)
 
         else:
             raise ValueError("count_time cannot be zero.")
