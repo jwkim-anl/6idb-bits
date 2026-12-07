@@ -94,7 +94,8 @@ Key device groups currently active:
 | `id6_b.devices.hkl_pvs.HklConversionPVs` | HKL-conversion PVs (UB matrix, detector centre/distance, axis directions); `"baseline"` | `hkl_pvs` |
 | `id6_b.devices.keithley.Keithley2400` | Keithley 2400 source meter | `keithley2400` |
 | `id6_b.devices.diffractometer.sim_creator` | Simulated E6C — `hklpy2.creator` plus `_TargetsFollowMotorsMixin` | `psic_sim` |
-| `hklpy2.creator` | E6C diffractometers (hkl, psi, q2 engines); real diffractometers use `EpicsMonochromatorRO` beam | `psic`, `psic_psi`, `psic_q` |
+| `id6_b.devices.diffractometer.PsicDiffractometer` | Real E6C diffractometer (hkl engine), `EpicsMonochromatorRO` beam | `psic` |
+| `hklpy2.creator` | E6C psi and q2 engines on `psic`'s real motors, `EpicsMonochromatorRO` beam; `psic_original` is the old creator form of `psic` | `psic_psi`, `psic_q`, `psic_original` |
 | `id6_b.devices.lambda_detector.Lambda250kDetector` | Lambda 250K area detector | `lambda250k` |
 | `apstools.devices.SimulatedApsPssShutterWithStatus` | Simulated shutter | `shutter` |
 
@@ -182,11 +183,22 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
   `PixelDirection2`.
 - **`keithley.py`** — `Keithley2400` (prefix `6idb1:K24K:`): `inp` (programmed voltage/current + ranges) and `meas` (sensed voltage/current, `sense_function`) sub-devices, plus `source_function`. Not labeled `"baseline"` — `meas.voltage` reads the EPICS UDF sentinel `9.91e37` whenever the sense function is not voltage. Ported from `bluesky/instrument/devices/keith2400.py`.
 - **`lakeshore_controllers.py`** — `LS340Device` for Lakeshore 340 temperature controller (currently disabled in devices.yml).
-- **`diffractometer.py`** — `PsicDiffractometer` and `sim_creator()` (`psic_sim`,
-  `hklpy2.creator` with the mixin below added to `class_bases`, since
-  `devices.yml` cannot pass a class object). `PsicDiffractometer` gets the
-  mixin through `DiffractometerCoreMixin`; `psic` is covered once
-  `devices.yml` defines it with that class instead of `hklpy2.creator`.
+- **`diffractometer.py`** — `PsicDiffractometer` (`psic`) and `sim_creator()`
+  (`psic_sim`, `hklpy2.creator` with the mixin below added to `class_bases`,
+  since `devices.yml` cannot pass a class object).
+
+  **`psic` is a `PsicDiffractometer`, not an `hklpy2.creator` entry, so the
+  live plot keeps its x axis** when a scan moves any part of `psic`; as an
+  `hklpy2.creator` device the x axis was lost. The class differs from the
+  creator's in two ways that bear on plotting: `_set_axes_kind()` makes every
+  real and pseudo axis `Kind.config | Kind.normal` rather than hinted, and
+  `DiffractometerCoreMixin.hints` reports only components hinted explicitly.
+  (`local_scans._collect_extras` adds the diffractometer as an extra device to
+  an HKL scan, and `extra_devices_wrapper` demotes an extra's hinted
+  components, which is where a hinted axis would be touched.) `psic_original`
+  in `devices.yml` is the old creator form, kept for reference. **`psic_sim`
+  does not have this**: `sim_creator()` adds only the targets mixin, so it is
+  still the creator's class as far as hints go.
 
   **`_TargetsFollowMotorsMixin` makes a one-axis hkl move start from where
   the motors are.** Moving one pseudo axis — `mv(psic.h, 1)`, or each step of
@@ -249,7 +261,7 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
     pv_energy: "BraggERdbkAO"       # → 6ida1:BraggERdbkAO  (keV readback)
     pv_wavelength: "BraggLambdaRdbkAO"  # → 6ida1:BraggLambdaRdbkAO  (Å readback)
   ```
-  The simulated diffractometer (`psic_sim`, via `id6_b.devices.diffractometer.sim_creator`) has no `beam_kwargs` and uses the default `WavelengthXray` soft signal.
+  The simulated diffractometer (`psic_sim`, via `id6_b.devices.diffractometer.sim_creator`) has no `beam_kwargs` and uses the default `WavelengthXray` soft signal. `psic` itself is now `PsicDiffractometer`, which builds the same beam from `mono_kwargs` in `devices/diffractometer.py`; the `psic_original` entry is the old `hklpy2.creator` form.
 - **`devices_aps_only.yml`** — `ApsMachineParametersDevice` (name `aps`), only loaded on APS subnet. Label is `"aps_machine"` (not `"baseline"`) because `ApsCycleComputedRO.get()` raises `UnboundLocalError` when APS cycle data is unavailable — a known apstools bug. Restore `"baseline"` once fixed upstream.
 
 ### Utilities (`src/id6_b/utils/`)

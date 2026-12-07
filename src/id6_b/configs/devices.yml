@@ -396,8 +396,15 @@ apstools.devices.SimulatedApsPssShutterWithStatus:
 - name: shutter
   labels: [ "shutters", "baseline" ]
 
+# PsicDiffractometer rather than hklpy2.creator so the live plot keeps its x
+# axis when a scan moves any part of psic (see devices/diffractometer.py).
+id6_b.devices.diffractometer.PsicDiffractometer:
+- name: psic
+  prefix: "6idb1:"
+  labels: [ "diffractometer", "hklpy2" ]
+
 # hklpy2.creator plus _TargetsFollowMotorsMixin (devices/diffractometer.py), so
-# a scan of psic_sim.h holds k and l where the motors are.
+# a scan of psic_sim.h holds k and l where the motors are, as psic does.
 id6_b.devices.diffractometer.sim_creator:
 - name: psic_sim
   geometry: E6C
@@ -405,10 +412,11 @@ id6_b.devices.diffractometer.sim_creator:
   reals: [ "mu", "eta", "chi", "phi", "nu", "delta" ]  # simulator
 
 hklpy2.creator:
-- name: psic
+# The old hklpy2.creator form of psic, kept for reference.
+- name: psic_original
   geometry: E6C
   labels: [ "diffractometer", "hklpy2" ]
-  prefix: "6idb1:"  
+  prefix: "6idb1:"
   beam_kwargs:
     class: hklpy2.incident.EpicsMonochromatorRO
     prefix: "6ida1:"
