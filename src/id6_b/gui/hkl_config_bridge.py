@@ -293,4 +293,28 @@ def _gui_hklconf_load_scan(name, uid, clear=True):
         print(f"! Not loaded: {type(exc).__name__}: {exc}")
         return
     print(f"Configuration of {name} restored from scan {uid}.")
+# -- the MCP dispatcher's calling convention ----------------------------
+# These return their report instead of printing it: an MCP client cannot see
+# the console, and the console sees the [LLM] line the dispatcher prints.
+
+
+def _gui_mcp_hklconf_list(device, source="file", limit=15):
+    """MCP: list saved configuration files, or previous scans holding one."""
+    if str(source) == "scan":
+        return {"source": "scan", "runs": _gui_hklconf_scans(device, limit)}
+    return {"source": "file", "files": _gui_hklconf_files()}
+
+
+def _gui_mcp_hklconf_load(device, path=None, uid=None, clear=True):
+    """MCP: restore an orientation from a file or from a previous scan."""
+    if (path is None) == (uid is None):
+        return {"error": "Give either path (a file) or uid (a previous scan)."}
+    if path is not None:
+        return {"loaded": _gui_hklconf_load_file(device, path, clear)}
+    return {"loaded": _gui_hklconf_load_scan(device, uid, clear)}
+
+
+def _gui_mcp_hklconf_save(device, path):
+    """MCP: write the current orientation to a file."""
+    return {"saved": _gui_hklconf_save(device, path)}
 '''

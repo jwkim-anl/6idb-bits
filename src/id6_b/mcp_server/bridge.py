@@ -61,7 +61,19 @@ ECHO_PREFIX = "[LLM]"
 #: Mutating ops are sent as real code, so they do.  The motion module adds its
 #: own reads to this set in :mod:`id6_b.mcp_server.session`, which is where the
 #: two are combined -- importing them here would be a cycle.
-READ_OPS = frozenset({"get_state", "get_position", "get_attenuation"})
+READ_OPS = frozenset(
+    {
+        "get_state",
+        "get_position",
+        "get_attenuation",
+        "get_feedback",
+        "get_mirrors",
+        "get_pva",
+        "get_shutter_hold",
+        "get_extra_devices",
+        "list_hkl_configs",
+    }
+)
 
 #: Message prefixes the ``_gui_hkl_*`` helpers use when they decline to do
 #: something.  Advisory only -- it sets the ``ok`` flag as a convenience, and
@@ -175,18 +187,55 @@ def _gui_mcp_ops():
         "request_scan": (
             _gui_mcp_request_scan,
             ("plan", "axes", "points", "time", "detectors", "fixq",
-             "allow_large_move"),
+             "allow_large_move", "snake", "exposure"),
             True,
             "session",
         ),
         "cancel_request": (_gui_mcp_op_cancel, ("token", "reason"), True, "session"),
-        # -- automatic attenuation -----------------------------------------
-        # Mutating but *not* parked for approval: it moves nothing itself.
-        # Same standing as set_mode or set_fixed_angles, which decide where a
-        # later approved move actually goes and are likewise ungated.  The
-        # filters do move once it is armed, but only inside a scan the
-        # operator approved, and every adjustment prints to the console.
+        # -- the beamline's own hardware: requested, never done -------------
+        "request_mirror_strip": (
+            _gui_mcp_request_mirror_strip,
+            ("mirror", "strip", "allow_large_move"),
+            True,
+            "session",
+        ),
+        "request_mirror_y": (
+            _gui_mcp_request_mirror_y,
+            ("angle", "y_avg", "track", "allow_large_move"),
+            True,
+            "session",
+        ),
+        "request_mirror2_y": (
+            _gui_mcp_request_mirror2_y,
+            ("angle", "y_avg", "allow_large_move"),
+            True,
+            "session",
+        ),
+        "request_bender": (
+            _gui_mcp_request_bender,
+            ("step", "position", "allow_large_move"),
+            True,
+            "session",
+        ),
+        "request_shutter": (_gui_mcp_request_shutter, ("action",), True, "session"),
+        # -- settings: act at once, like set_mode and set_attenuation -------
+        # None of these moves anything by itself.  Each prints its [LLM] line
+        # and shows in the GUI, which is the whole visibility budget they get.
         "set_attenuation": (_gui_mcp_atten_set, ("values",), True, "session"),
+        "set_feedback": (_gui_mcp_beam_set, ("on",), True, "session"),
+        "set_pva": (_gui_mcp_pva_set, ("values",), True, "session"),
+        "set_shutter_hold": (_gui_mcp_hold_set, ("values",), True, "session"),
+        "set_mirror_settings": (_gui_mcp_mirror_set, ("values",), True, "session"),
+        "add_extra_device": (_gui_mcp_extra_add, ("name",), True, "session"),
+        "remove_extra_device": (_gui_mcp_extra_remove, ("name",), True, "session"),
+        "load_hkl_config": (
+            _gui_mcp_hklconf_load,
+            ("path", "uid", "clear"),
+            True,
+            "hkl",
+        ),
+        "save_hkl_config": (_gui_mcp_hklconf_save, ("path",), True, "hkl"),
+        # -- automatic attenuation -----------------------------------------
         # -- reading the session -------------------------------------------
         "get_attenuation": (_gui_mcp_atten_state, (), False, "session"),
         "get_request": (_gui_mcp_request_state, (), False, "session"),
@@ -195,6 +244,12 @@ def _gui_mcp_ops():
         "list_signals": (_gui_mcp_list_signals, ("name",), False, "session"),
         "get_counters": (_gui_mcp_counters, (), False, "session"),
         "get_last_scan": (_gui_mcp_last_scan, (), False, "session"),
+        "get_feedback": (_gui_mcp_beam_state, (), False, "session"),
+        "get_mirrors": (_gui_mcp_mirror_state, (), False, "session"),
+        "get_pva": (_gui_mcp_pva_state, (), False, "session"),
+        "get_shutter_hold": (_gui_mcp_hold_state, (), False, "session"),
+        "get_extra_devices": (_gui_mcp_extras_state, (), False, "session"),
+        "list_hkl_configs": (_gui_mcp_hklconf_list, ("source", "limit"), False, "hkl"),
     }
 
 

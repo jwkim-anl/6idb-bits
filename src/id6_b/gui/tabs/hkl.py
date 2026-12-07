@@ -712,10 +712,19 @@ class HklTab(BaseTab):
 
     def on_kernel_state(self, state):
         """Track idleness: nothing may be edited while a plan is running."""
+        was_idle = self._kernel_idle
         self._kernel_idle = state == "idle"
         if state in ("idle", "dead"):
             self._finish_progress()
         if state == "idle" and not self._state:
+            self.refresh()
+        elif state == "idle" and not was_idle:
+            # Every busy->idle edge, as tabs/scan.py does.  An orientation can
+            # be changed from outside this tab -- a console `br()`, an MCP
+            # set_lattice, a load_hkl_config -- and each of those runs in the
+            # kernel and so ends on such an edge.  Without this the tab went
+            # on showing the old sample and UB until something else refreshed
+            # it.
             self.refresh()
         if state == "dead":
             self._status.setText("Kernel is not running.")

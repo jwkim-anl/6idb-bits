@@ -10,11 +10,22 @@ DATABROKER_CATALOG: &databroker_catalog 6idb
 
 ### RunEngine configuration
 RUN_ENGINE:
+    ### Rewritten into RE.md at EVERY session start, overwriting whatever the
+    ### previous session stored in MD_PATH below.  Keep only the keys that
+    ### really are properties of the station rather than of the experiment.
     DEFAULT_METADATA:
         beamline_id: 6-ID-B
         instrument_name: APS station 6-ID-B
-        proposal_id: commissioning
         databroker_catalog: *databroker_catalog
+
+    ### Applied by startup.py only when the key is ABSENT -- so the first
+    ### session on a fresh working directory gets a value, and every session
+    ### after that keeps what was last set (Status tab -> Run metadata, or
+    ### RE.md["proposal_id"] = ...), which MD_PATH carries over.
+    ### proposal_id lives here, not in DEFAULT_METADATA, for exactly that
+    ### reason: it is a property of the experiment, and it changes.
+    INITIAL_METADATA:
+        proposal_id: commissioning
 
     ### EPICS PV to use for the `scan_id`.
     ### Default: `RE.md["scan_id"]` (not using an EPICS PV)

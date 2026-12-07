@@ -41,11 +41,16 @@ from ..mcp_server.bridge import MCP_HELPERS_CODE
 from ..mcp_server.motion import MOTION_HELPERS_CODE
 from ..mcp_server.session import POINTER_NAME
 from .atten_bridge import ATTEN_HELPERS_CODE
+from .beam_bridge import BEAM_HELPERS_CODE
+from .fly_bridge import FLY_HELPERS_CODE
 from .hkl_bridge import HKL_HELPERS_CODE
 from .hkl_config_bridge import HKL_CONFIG_HELPERS_CODE
+from .mirror_bridge import MIRROR_HELPERS_CODE
 from .pva_bridge import PVA_HELPERS_CODE
 from .session_setup import SESSION_SETUP_CODE
+from .shutter_bridge import SHUTTER_HELPERS_CODE
 from .spec_bridge import SPEC_HELPERS_CODE
+from .tracking_bridge import TRACKING_HELPERS_CODE
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +63,16 @@ BOOTSTRAP_CODE = "from id6_b.startup import *"
 #: anything that needs error handling per device has to live here.
 HELPERS_CODE = '''\
 def _gui_device_table():
-    """Return (name, class, prefix, labels, connected) for each root device."""
+    """Return (name, class, prefix, labels, connected, in_baseline) per root device.
+
+    *in_baseline* is whether the device is in ``sd.baseline`` now -- which,
+    since ``utils/device_loader.py``, a "baseline"-labelled device is not when
+    its IOC was down at startup.  ``None`` when there is no ``sd`` to ask.
+    """
+    try:
+        _baseline_ids = {id(_b) for _b in sd.baseline}
+    except Exception:
+        _baseline_ids = None
     rows = []
     for _d in sorted(oregistry.root_devices, key=lambda d: d.name):
         try:
@@ -71,6 +85,7 @@ def _gui_device_table():
             str(getattr(_d, "prefix", "")),
             ",".join(sorted(getattr(_d, "_ophyd_labels_", None) or [])),
             _conn,
+            None if _baseline_ids is None else id(_d) in _baseline_ids,
         ))
     return rows
 
@@ -124,6 +139,21 @@ def _gui_addable_devices():
             continue
         rows.append((_d.name, type(_d).__name__, str(getattr(_d, "prefix", ""))))
     return rows
+
+
+def _gui_mcp_extras_state(device):
+    """MCP: the devices recorded at every scan point, and what may be added."""
+    return _gui_extra_devices()
+
+
+def _gui_mcp_extra_add(device, name):
+    """MCP: record *name* at every scan point."""
+    return _gui_add_extra(name)
+
+
+def _gui_mcp_extra_remove(device, name):
+    """MCP: stop recording *name* at every scan point."""
+    return _gui_remove_extra(name)
 
 
 def _gui_add_extra(name):
@@ -226,7 +256,12 @@ def _gui_scan_options():
     (``psic.h``).  It falls out of the same walk, so it costs no extra
     round-trip -- and because containers are skipped here, only leaves appear,
     which is exactly the disambiguation the plans have to do the hard way.
+
+    ``fly_axes`` is the subset the fly plans accept: ``EpicsMotor`` and its
+    subclasses (``AnalyzerMotor``), tested with ``isinstance`` because the
+    class *name* in ``axes`` misses subclasses.
     """
+    from ophyd import EpicsMotor
     from ophyd import Signal
 
     def _movable(obj):
@@ -235,12 +270,14 @@ def _gui_scan_options():
         except Exception:
             return False
 
-    axes, seen, fields = [], set(), {}
+    axes, seen, fields, fly_axes = [], set(), {}, []
 
     def _add(obj, path):
         if path not in seen:
             seen.add(path)
             axes.append((path, type(obj).__name__))
+            if isinstance(obj, EpicsMotor):
+                fly_axes.append(path)
             try:
                 for _f in obj.hints.get("fields", ()):
                     fields.setdefault(_f, path)
@@ -278,6 +315,7 @@ def _gui_scan_options():
     return {
         "axes": axes,
         "axis_fields": fields,
+        "fly_axes": fly_axes,
         "detector_candidates": candidates,
         "detectors_selected": selected,
         "monitor": monitor,
@@ -413,10 +451,9 @@ def _gui_set_metadata(login_id=None, proposal_id=None):
         return
     print("Run metadata: " + ", ".join(_changed))
     print(
-        "  Recorded in every run started from now on.  Reset at the next "
-        "session start -- proposal_id comes from iconfig.yml's RUN_ENGINE "
-        "DEFAULT_METADATA, login_id is recomputed from the login -- so edit "
-        "iconfig.yml to change them for good."
+        "  Recorded in every run started from now on.  proposal_id is "
+        "remembered for the next session; login_id is recomputed from the "
+        "login at every start, so edit iconfig.yml to change that one."
     )
 '''
 
@@ -451,6 +488,36 @@ KERNEL_EXPRESSIONS = {
     # recent outcomes, and whether motion requests are switched off.  Polled
     # with the rest rather than by a reader of its own.
     "mcp_pending": "_gui_mcp_pending_info()",
+    # The Beam control tab learns its PV names and the feedback calc from
+    # here; the live values it reads over Channel Access itself, so the tab
+    # keeps working while the kernel is busy with a scan.
+    "beam_control": "_gui_beam_state()",
+    # The same tab's mirror group: strip tables, tracking and the readback
+    # PV names.  The positions themselves it reads over Channel Access.
+    "double_mirror": "_gui_mirror_state()",
+    # Energy tracking: the undulator's on the Beam control tab, the
+    # polarization analyzer's on the Detectors tab.  Soft signals in the
+    # kernel, so polled here -- there is no PV to read them over.
+    "beam_undulator": "_gui_undulator_state()",
+    "detector_analyzer": "_gui_analyzer_state()",
+    # The settings groups, so a change made from the console or by an MCP
+    # client reaches the screen without anyone pressing Reload.  These used
+    # to be fetched only by each tab's refresh(), which is why an LLM arming
+    # the PVA cache left the box unticked.  An idle-edge trigger is not
+    # enough on its own: an MCP op goes busy->idle inside one poll interval,
+    # so the poller never sees the busy and there is no edge to react to.
+    #
+    # `_gui_atten_state(False)` omits the channel lists -- the only costly
+    # part, a walk of every detector signal -- which the Reload button still
+    # asks for in full.
+    "detector_attenuation": "_gui_atten_state(False)",
+    "detector_pva": "_gui_pva_state()",
+    "scan_shutter": "_gui_shutter_state()",
+    # Just the names -- a comprehension over a short list.  The Detectors tab
+    # watches it for changes and rebuilds its tree only when it really moved,
+    # which is what lets an `add_extra_device` show up without rebuilding the
+    # tree (and discarding an unapplied Kind click) on every idle edge.
+    "detector_extras": "_gui_extra_devices()",
 }
 
 
@@ -630,7 +697,12 @@ class KernelSession(QObject):
             MOTION_HELPERS_CODE,
             ATTEN_HELPERS_CODE,
             PVA_HELPERS_CODE,
+            SHUTTER_HELPERS_CODE,
             SPEC_HELPERS_CODE,
+            BEAM_HELPERS_CODE,
+            MIRROR_HELPERS_CODE,
+            TRACKING_HELPERS_CODE,
+            FLY_HELPERS_CODE,
         ]
         if follow_up_code:
             parts.append(follow_up_code)

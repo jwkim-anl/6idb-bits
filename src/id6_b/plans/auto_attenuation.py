@@ -11,6 +11,11 @@ realize a further step because the absorber combinations are discrete.
 Rejected readings are *dropped*, not saved, so only the accepted count for
 each point reaches the primary stream and the scan plot stays clean.
 
+When a scan ends -- cleanly, on an exception or on a Ctrl-C abort -- the
+transmission is parked where ``after_scan`` says.  The default is
+:data:`CLOSED`, every absorber in, so the detector is not left facing the beam
+at whatever transmission the last point happened to need.
+
 This is off until :func:`attenuation_setup` is called, and while it is off the
 scans behave exactly as they did before it existed.
 
@@ -19,8 +24,12 @@ Usage
 ::
 
     attenuation_setup(signal=lambda250k.stats5.max_value, low=200, high=3000)
-    RE(ascan(psic.eta, -1, 1, 51, 1.0))
+    RE(ascan(psic.eta, -1, 1, 51, 1.0))   # ends with the filters closed
     auto_atten.enabled = False          # switch off, keep the settings
+
+    attenuation_setup(after_scan="min")   # park at the scan's own minimum
+    attenuation_setup(after_scan=1e-6)    # park at a particular transmission
+    attenuation_setup(after_scan=None)    # leave the filters where they are
 
 For the Lambda 250K, ``stats5`` is the stats plugin fed by ``PROC1`` -- the
 whole frame -- while ``stats1``-``stats4`` are fed by ``ROI1``-``ROI4``.  So
@@ -34,6 +43,7 @@ __all__ = [
     "auto_atten",
     "attenuation_setup",
     "attenuated_trigger_and_read",
+    "attenuation_decorator",
     "one_local_shot",
 ]
 
@@ -50,6 +60,8 @@ from bluesky.plan_stubs import sleep as bps_sleep
 from bluesky.plan_stubs import trigger
 from bluesky.plan_stubs import trigger_and_read
 from bluesky.plan_stubs import wait
+from bluesky.preprocessors import finalize_wrapper
+from bluesky.preprocessors import make_decorator
 from bluesky.utils import separate_devices
 from bluesky.utils import short_uid
 from ophyd.status import Status
@@ -60,6 +72,14 @@ logger = getLogger(__name__)
 #: instead of stepping by a fixed multiplier.  Spelled ``"auto"`` so it can
 #: be typed at the prompt.
 AUTO = "auto"
+
+#: ``after_scan`` settings.  ``CLOSED`` parks at :attr:`min_transmission`
+#: (1e-10 by default, i.e. every absorber in); ``SCAN_MIN`` parks at the most
+#: attenuated transmission the scan actually ran at; ``None`` leaves the
+#: filters wherever the last point left them.  A number is also accepted and
+#: is the transmission to park at.
+CLOSED = "closed"
+SCAN_MIN = "min"
 
 #: Distinguishes "argument not given" from ``None`` in
 #: :func:`attenuation_setup`, so ``factor=None`` can mean AUTO rather than
@@ -151,6 +171,16 @@ class AutoAttenuation:
         Add the filter bank to the recorded devices, so every event carries
         the transmission it was taken at.  Leave this on: without it the
         points are on different scales with nothing to renormalize by.
+    after_scan : str, float or None
+        Where to leave the transmission when a scan ends -- on a clean
+        finish, on an exception and on a Ctrl-C abort alike.  :data:`CLOSED`
+        (the default) parks at :attr:`min_transmission`, so the detector is
+        behind every absorber the bank has whatever is done next;
+        :data:`SCAN_MIN` parks at the most attenuated transmission the scan
+        actually ran at, which protects against the brightest point that scan
+        saw and costs the next scan nothing; a number parks at that
+        transmission; ``None`` leaves the filters where the last point left
+        them.
     """
 
     def __init__(self):
@@ -168,6 +198,10 @@ class AutoAttenuation:
         self.counter_timeout = 2.0
         self.filters_name = "filters"
         self.record = True
+        self.after_scan = CLOSED
+        # Runtime state, not a setting: the lowest transmission seen since
+        # the current scan started.  Reset by attenuation_wrapper.
+        self._scan_minimum = None
 
     @property
     def filters(self):
@@ -238,6 +272,53 @@ class AutoAttenuation:
         """Geometric centre of the accept window, the calculated target."""
         return (self.low * self.high) ** 0.5
 
+    def start_scan(self):
+        """Forget the previous scan's transmissions."""
+        self._scan_minimum = None
+
+    def note_transmission(self, transmission):
+        """Record a transmission this scan actually ran at."""
+        if transmission is None:
+            return
+        try:
+            value = float(transmission)
+        except (TypeError, ValueError):
+            return
+        if self._scan_minimum is None or value < self._scan_minimum:
+            self._scan_minimum = value
+
+    @property
+    def scan_minimum(self):
+        """Lowest transmission seen since the scan started, or None."""
+        return self._scan_minimum
+
+    def parking_transmission(self):
+        """Return the transmission to leave behind, or None to leave it be.
+
+        None also covers :data:`SCAN_MIN` on a scan that recorded nothing --
+        one that died before its first point, say.  There is no observed
+        minimum to go back to then, and inventing one would park at a
+        transmission this scan never established was safe.
+        """
+        setting = self.after_scan
+        if setting is None:
+            return None
+        if setting == CLOSED:
+            target = self.min_transmission
+        elif setting == SCAN_MIN:
+            if self._scan_minimum is None:
+                return None
+            target = self._scan_minimum
+        else:
+            try:
+                target = float(setting)
+            except (TypeError, ValueError):
+                return None
+        # A parked transmission is a requested transmission, so the same
+        # clamp applies: raising min_transmission to stop the loop
+        # attenuating past some point stops the parking there too.
+        return min(max(target, self.min_transmission), self.max_transmission)
+
     def __repr__(self):
         """Summarize the settings on one or two lines."""
         if not self.enabled:
@@ -248,8 +329,19 @@ class AutoAttenuation:
             f"AutoAttenuation(signal={self.signal!r}, "
             f"low={self.low:g}, high={self.high:g}, step={step}, "
             f"transmission in [{self.min_transmission:g}, "
-            f"{self.max_transmission:g}], max_tries={self.max_tries})"
+            f"{self.max_transmission:g}], max_tries={self.max_tries}, "
+            f"after_scan={self.describe_after_scan()})"
         )
+
+    def describe_after_scan(self):
+        """One phrase for where a scan will leave the transmission."""
+        if self.after_scan is None:
+            return "left as it is"
+        if self.after_scan == CLOSED:
+            return f"closed to {self.min_transmission:g}"
+        if self.after_scan == SCAN_MIN:
+            return "the scan's own minimum"
+        return f"{float(self.after_scan):g}"
 
 
 auto_atten = AutoAttenuation()
@@ -272,6 +364,7 @@ def attenuation_setup(
     max_tries=_UNSET,
     counter_signal=_UNSET,
     counter_timeout=_UNSET,
+    after_scan=_UNSET,
     enabled=True,
 ):
     """Configure automatic transmission control.  Call once per session.
@@ -317,6 +410,14 @@ def attenuation_setup(
         area detector, whose plugin callbacks are asynchronous.
     counter_timeout : float
         Seconds to wait on *counter_signal* before using the reading anyway.
+    after_scan : str, float or None
+        Where to leave the transmission when a scan ends, however it ends.
+        ``CLOSED`` (``"closed"``, the default) parks at *min_transmission* --
+        1e-10 unless raised, which is every absorber the bank has.
+        ``SCAN_MIN`` (``"min"``) parks at the most attenuated transmission
+        the scan actually ran at.  A number parks at that transmission.
+        ``None`` leaves the filters alone, which is how this behaved before
+        the setting existed.
     enabled : bool
         Set False to switch the mechanism off without losing the settings.
 
@@ -336,6 +437,8 @@ def attenuation_setup(
             auto_atten.signal = getattr(signal, "name", signal)
         if counter_signal is not _UNSET:
             auto_atten.counter_signal = counter_signal
+        if after_scan is not _UNSET:
+            auto_atten.after_scan = _normalize_after_scan(after_scan)
 
         for name, value in (
             ("low", low),
@@ -362,6 +465,36 @@ def attenuation_setup(
 
     print(auto_atten)
     return auto_atten
+
+
+#: What the GUI, an MCP client or a typist may spell "leave the filters
+#: alone" as.  The console's own spelling is ``None``.
+_AFTER_SCAN_OFF = {"", "none", "keep", "off", "no", "false"}
+
+
+def _normalize_after_scan(value):
+    """Return *value* as None, CLOSED, SCAN_MIN or a float.
+
+    Spelled out here rather than in the callers so the console, the Detectors
+    tab and an MCP client all read the same words.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _AFTER_SCAN_OFF:
+            return None
+        if text in (CLOSED, SCAN_MIN):
+            return text
+        try:
+            return float(text)
+        except ValueError:
+            raise ValueError(
+                f"after_scan must be {CLOSED!r}, {SCAN_MIN!r}, a transmission "
+                f"between 0 and 1, or None to leave the filters alone. "
+                f"Got {value!r}."
+            ) from None
+    return float(value)
 
 
 def _validate():
@@ -402,6 +535,15 @@ def _validate():
             f"{auto_atten.min_transmission:g} and "
             f"{auto_atten.max_transmission:g}."
         )
+
+    after = auto_atten.after_scan
+    if after is not None and after not in (CLOSED, SCAN_MIN):
+        if not 0 < float(after) <= 1:
+            raise ValueError(
+                f"after_scan must be a transmission in (0, 1], got "
+                f"{float(after):g}. Use {CLOSED!r} to park at "
+                "min_transmission, or None to leave the filters alone."
+            )
 
     # A warning, not an error: the scan may pass detectors= explicitly.
     try:
@@ -490,6 +632,7 @@ def attenuated_trigger_and_read(devices, name="primary"):
     setter = _WriteOnly(filters.transmission)
     devices = separate_devices(list(devices))
     transmission = yield from rd(filters.transmission)
+    auto_atten.note_transmission(transmission)
     stuck = False
 
     for attempt in range(auto_atten.max_tries + 1):
@@ -574,6 +717,7 @@ def attenuated_trigger_and_read(devices, name="primary"):
         transmission, stuck = yield from _wait_for_transmission(
             filters.transmission, previous
         )
+        auto_atten.note_transmission(transmission)
         if stuck:
             logger.warning(
                 "Automatic attenuation: asked for transmission %g but %s "
@@ -585,6 +729,61 @@ def attenuated_trigger_and_read(devices, name="primary"):
                 transmission,
                 auto_atten.move_timeout,
             )
+
+
+def park_filters():
+    """Leave the transmission where :attr:`AutoAttenuation.after_scan` says.
+
+    A plan stub, so it can be run by hand as well as from the wrapper.
+    Nothing here is allowed to raise: it runs from a ``finalize_wrapper``,
+    where an exception would mask whatever ended the scan.
+    """
+    try:
+        target = auto_atten.parking_transmission()
+        filters = auto_atten.filters
+        if target is None or filters is None:
+            return
+        current = yield from rd(filters.transmission)
+        if current is not None and _same(float(current), target):
+            return
+        yield from bps_mv(_WriteOnly(filters.transmission), target)
+        logger.info(
+            "Automatic attenuation: scan over, transmission %g -> %g (%s).",
+            float(current) if current is not None else float("nan"),
+            target,
+            auto_atten.describe_after_scan(),
+        )
+    except Exception:  # noqa: BLE001 - must not mask the scan's own end
+        logger.exception(
+            "Automatic attenuation: could not park the filter transmission. "
+            "The detector may be left exposed -- check filters.transmission."
+        )
+
+
+def attenuation_wrapper(plan):
+    """Run *plan*, then leave the transmission somewhere safe.
+
+    A no-op that yields *plan* unchanged when the mechanism is not armed or
+    ``after_scan`` is None, so a session that has not configured any of this
+    behaves exactly as it did before the setting existed.
+
+    ``count``/``ascan``/``grid_scan`` apply this *outside* ``subs_decorator``,
+    so the parking write lands after the run has closed.  The baseline stream
+    is read at close, and a transmission the scan never counted at has no
+    business being the value recorded there.
+    """
+    if not auto_atten.ready or auto_atten.after_scan is None:
+        return (yield from plan)
+
+    auto_atten.start_scan()
+    # finalize_wrapper runs the parking on a clean finish, on an exception
+    # and on a Ctrl-C abort alike.  The abort is the case that matters most:
+    # a scan killed part way through is exactly when the filters are least
+    # likely to be where anyone expects them.
+    return (yield from finalize_wrapper(plan, park_filters()))
+
+
+attenuation_decorator = make_decorator(attenuation_wrapper)
 
 
 def one_local_shot(detectors, take_reading=None):
@@ -610,5 +809,8 @@ def attenuation_metadata():
             min_transmission=auto_atten.min_transmission,
             max_transmission=auto_atten.max_transmission,
             max_tries=auto_atten.max_tries,
+            after_scan=(
+                "none" if auto_atten.after_scan is None else str(auto_atten.after_scan)
+            ),
         )
     )

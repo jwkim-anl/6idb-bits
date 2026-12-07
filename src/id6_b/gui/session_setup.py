@@ -13,6 +13,13 @@ prompt, because neither reads this module.
 The configuration is read *in the kernel* rather than in the GUI process:
 ``iconfig`` is already in the session namespace after ``from id6_b.startup
 import *``, so nothing here has to find or parse the file a second time.
+
+The sample and file base name are taken from the **previous session** when
+there is one -- :func:`id6_b.utils.experiment_utils.load_session_state`, saved
+by the property setters over there -- falling back to the ``AUTO_SETUP``
+values, which are therefore the seed rather than the answer.  Set
+``GUI.AUTO_SETUP.RESTORE_PREVIOUS: false`` in ``iconfig.yml`` to pin the
+configured values instead.  The base path is deliberately never restored.
 """
 
 #: Installed in the kernel by :meth:`~id6_b.gui.kernel.KernelSession.bootstrap`,
@@ -36,11 +43,34 @@ def _gui_auto_setup():
     )
 
     _exp = _cfg.get("EXPERIMENT") or {}
+
+    # The previous session's sample and file base name win over the static
+    # iconfig values, which are the seed for a machine that has never run one.
+    # Restoring is done here and only here: the console and queue-server
+    # workflows deliberately keep prompting, the same line AUTO_SETUP already
+    # draws.  The base path is never restored -- see experiment_utils.
+    _saved = {}
+    if _cfg.get("RESTORE_PREVIOUS", True):
+        try:
+            from id6_b.utils.experiment_utils import load_session_state
+
+            _saved = load_session_state()
+        except Exception as _exc:
+            print(f"AUTO_SETUP: could not read the previous session: {_exc!r}")
+
+    _sample = _saved.get("sample") or _exp.get("SAMPLE", "test")
+    _base_name = _saved.get("file_base_name") or _exp.get("FILE_BASE_NAME", "scan")
+    if _saved:
+        print(
+            "  Restored from the previous session: "
+            + ", ".join(f"{_k} = {_v!r}" for _k, _v in sorted(_saved.items()))
+        )
+
     try:
         experiment_setup(
             _exp.get("BASE_PATH", ""),        # "" -> the current directory
-            _exp.get("SAMPLE", "test"),
-            _exp.get("FILE_BASE_NAME", "scan"),
+            _sample,
+            _base_name,
         )
     except Exception as _exc:
         print(f"AUTO_SETUP: experiment_setup() failed: {_exc!r}")

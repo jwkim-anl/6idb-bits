@@ -28,6 +28,13 @@ The session is the source for the UB matrix and for the centre channel:
 ``psic.sample.UB`` and ``lambda250k.xcenter``/``ycenter`` are pushed out, and a
 stray ``caput`` into either PV is corrected on the next tick.
 
+The diffractometer's present h, k, l go to ``6idb:spec:H``/``K``/``L``.  It is
+``diffractometer.position`` that is published -- computed from the motor
+readbacks -- not the pseudo axes' last commanded targets, which go stale as
+soon as an angle is moved directly.  At the watcher's rate, so during a move
+or a scan the PVs follow once per ``interval`` (1 s by default;
+``hkl_pv_setup(interval=0.2)`` for faster).
+
 ``DetectorSetup:Distance`` is **not** synced -- nothing in the session sources
 it.  Set it directly (``hkl_pvs.distance.put(400.644)``); ``repr(hkl_pv)``
 reports what it holds.
@@ -57,14 +64,19 @@ from ..devices.hkl_pvs import BEAM_DIRECTIONS
 from ..devices.hkl_pvs import BEAM_KEYS
 from ..devices.hkl_pvs import CONVENTIONS
 from ..devices.hkl_pvs import DIRECTION_KEYS
+from ..devices.hkl_pvs import HKL_KEYS
 
 logger = getLogger(__name__)
 
 #: Tolerance for deciding a floating-point PV already holds the wanted value.
 TOLERANCE = 1e-12
 
+#: Tolerance for h, k, l.  These are recomputed from motor readbacks every
+#: tick, so encoder jitter would otherwise mean a write every second.
+HKL_TOLERANCE = 1e-6
 
-def _close(current, wanted):
+
+def _close(current, wanted, tolerance=TOLERANCE):
     """True when the array *current* already holds *wanted*.
 
     A PV that is disconnected, empty or the wrong length counts as different,
@@ -84,7 +96,7 @@ def _close(current, wanted):
         return False
     if len(values) != len(wanted):
         return False
-    return all(abs(a - b) <= TOLERANCE for a, b in zip(values, wanted, strict=True))
+    return all(abs(a - b) <= tolerance for a, b in zip(values, wanted, strict=True))
 
 
 class HklPvSync:
@@ -99,7 +111,7 @@ class HklPvSync:
         Name of the :class:`~id6_b.devices.hkl_pvs.HklConversionPVs` in
         ``oregistry``.
     diffractometer : str
-        Registry name of the diffractometer whose UB is published.
+        Registry name of the diffractometer whose UB and h, k, l are published.
     detector : str
         Registry name of the detector whose ``xcenter``/``ycenter`` are
         published.
@@ -130,7 +142,7 @@ class HklPvSync:
 
     @property
     def diffractometer_device(self):
-        """The diffractometer whose UB is published, or None."""
+        """The diffractometer whose UB and h, k, l are published, or None."""
         return oregistry.find(self.diffractometer, allow_none=True)
 
     @property
@@ -153,19 +165,29 @@ class HklPvSync:
     def values(self):
         """What the PVs should hold, plus a reason for anything missing.
 
-        Returns a dict with ``ub`` (nine floats, row-major), ``center``
-        (``[x, y]``), ``directions`` (key -> string), ``beam`` (three floats)
-        and ``problems``, a list of sentences naming whatever could not be
+        Returns a dict with ``ub`` (nine floats, row-major), ``hkl`` (the
+        diffractometer's present ``[h, k, l]``), ``center`` (``[x, y]``),
+        ``directions`` (key -> string), ``beam`` (three floats) and
+        ``problems``, a list of sentences naming whatever could not be
         worked out.  A missing piece is left as None rather than raising, so
         one absent device does not stop the others being published.
         """
         problems = []
 
         ub = None
+        hkl = None
         diffractometer = self.diffractometer_device
         if diffractometer is None:
             problems.append(f"No diffractometer named '{self.diffractometer}'.")
         else:
+            try:
+                # The readback, from the motors -- not the pseudo axes' targets.
+                position = diffractometer.position
+                hkl = [float(getattr(position, key)) for key in HKL_KEYS]
+            except Exception as exc:  # noqa: BLE001 - reported, not raised
+                problems.append(
+                    f"Could not read {self.diffractometer}'s h, k, l: {exc}"
+                )
             try:
                 rows = diffractometer.sample.UB
                 # hklpy2 types this as list[list[float]], but hkl_soleil can
@@ -216,6 +238,7 @@ class HklPvSync:
 
         return {
             "ub": ub,
+            "hkl": hkl,
             "center": center,
             "directions": dict(directions),
             "beam": beam,
@@ -244,6 +267,13 @@ class HklPvSync:
                 device.ub_matrix.put(wanted["ub"])
                 written["ub_matrix"] = wanted["ub"]
 
+        if wanted["hkl"] is not None:
+            for key, new in zip(HKL_KEYS, wanted["hkl"], strict=True):
+                signal = getattr(device, key)
+                if not _close(signal.get(), [new], HKL_TOLERANCE):
+                    signal.put(new)
+                    written[key] = new
+
         if wanted["center"] is not None:
             if not _close(device.center_pixel.get(), wanted["center"]):
                 device.center_pixel.put(wanted["center"])
@@ -268,8 +298,11 @@ class HklPvSync:
                     signal.put(new)
                     written[key] = new
 
-        if written:
-            logger.info("HKL PVs updated: %s", ", ".join(sorted(written)))
+        # h, k, l change whenever a motor moves, so logging them would put a
+        # line in the log every second of every scan.
+        logged = sorted(key for key in written if key not in HKL_KEYS)
+        if logged:
+            logger.info("HKL PVs updated: %s", ", ".join(logged))
         return written
 
     # ----------------------------------------------------------- watcher
@@ -344,6 +377,14 @@ class HklPvSync:
                 lines.append("UB:")
                 for row in rows:
                     lines.append("  " + "  ".join(f"{v: .6g}" for v in row))
+            if wanted["hkl"] is not None:
+                h, k, l = wanted["hkl"]  # noqa: E741
+                lines.append(
+                    f"h k l:          {h:.5f} {k:.5f} {l:.5f}"
+                    f"  -> {device.spec_prefix}spec:H/K/L"
+                    if device is not None
+                    else f"h k l:          {h:.5f} {k:.5f} {l:.5f}"
+                )
             if wanted["center"] is not None:
                 x, y = wanted["center"]
                 lines.append(f"Centre pixel:   {x:g}, {y:g}")
@@ -388,7 +429,8 @@ def hkl_pv_setup(
     device : str, optional
         Registry name of the ``HklConversionPVs`` device.
     diffractometer : str, optional
-        Registry name of the diffractometer whose UB is published.
+        Registry name of the diffractometer whose UB and h, k, l are
+        published.
     detector : str, optional
         Registry name of the detector whose centre channel is published.
     convention : str, optional

@@ -4,8 +4,19 @@
 
 CONDA_ENV="6idb-bits"
 
-# Activate conda
+# Activate conda.  Works even when conda is not on PATH (e.g. a tcsh login
+# shell that never ran `conda init`): fall back to the known installations.
 CONDA_BASE=$(conda info --base 2>/dev/null)
+if [ -z "${CONDA_BASE}" ]; then
+    for candidate in \
+        /net/aquila/export/APSmaster/gateway/anaconda3/x86_64 \
+        "${HOME}/anaconda3"; do
+        if [ -f "${candidate}/etc/profile.d/conda.sh" ]; then
+            CONDA_BASE="${candidate}"
+            break
+        fi
+    done
+fi
 if [ -z "${CONDA_BASE}" ]; then
     echo "ERROR: conda not found. Make sure conda is initialized in your shell."
     exit 1

@@ -174,4 +174,16 @@ def _gui_pva_set(values):
         return {"error": "Cannot apply settings: %s: %s" % (type(exc).__name__, exc)}
 
     return _gui_pva_state()
+# -- the MCP dispatcher's calling convention ----------------------------
+# Every op is called as function(device, *args); these adapt and add nothing.
+
+
+def _gui_mcp_pva_state(device):
+    """MCP: report the PVA streaming cache settings."""
+    return _gui_pva_state()
+
+
+def _gui_mcp_pva_set(device, values):
+    """MCP: apply PVA streaming cache settings."""
+    return _gui_pva_set(values)
 '''

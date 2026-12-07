@@ -24,6 +24,20 @@ def value_label(text=PLACEHOLDER):
     return label
 
 
+def _apply_to_widget(widget, value):
+    """Write *value* into whichever kind of widget this is."""
+    blocked = widget.blockSignals(True)
+    try:
+        if hasattr(widget, "setChecked"):
+            widget.setChecked(bool(value))
+        elif hasattr(widget, "setCurrentText"):
+            widget.setCurrentText("" if value is None else str(value))
+        else:
+            widget.setText("" if value is None else str(value))
+    finally:
+        widget.blockSignals(blocked)
+
+
 class BaseTab(QWidget):
     """A tab in the upper pane.
 
@@ -44,6 +58,53 @@ class BaseTab(QWidget):
     #: Set by MainWindow after the poller exists; lets a tab ask the kernel an
     #: occasional one-off question via :meth:`request`.
     poller = None
+
+    #: Last value each :meth:`follow_kernel` key was seen to hold *in the
+    #: kernel*, which is what distinguishes "someone else changed it" from
+    #: "the poll is repeating itself".
+    _kernel_echo = None
+
+    def follow_kernel(self, key, widget, value):
+        """Show the kernel's *value* in *widget* when it changed externally.
+
+        The problem this solves: a settings box filled from the kernel on
+        every poll pulls the text out from under whoever is typing, so these
+        tabs used to fill once and then never again -- which meant a change
+        made from the console or by an MCP client never reached the screen at
+        all.  The check box for the PVA cache stayed unticked after an LLM
+        armed it.
+
+        The rule is to compare against *the kernel's previous answer*, not
+        against the widget.  An unchanged answer touches nothing, so local
+        edits survive the poll; a changed one is somebody else's doing and is
+        shown.  A widget with focus is left alone either way and picks the
+        change up once focus moves on, so the update cannot land mid-keystroke.
+
+        Returns True when the widget was written.
+        """
+        if self._kernel_echo is None:
+            self._kernel_echo = {}
+        first = key not in self._kernel_echo
+        if not first and self._kernel_echo[key] == value:
+            return False
+        if not first and widget.hasFocus():
+            # Do not record it either: the change is applied on a later poll,
+            # once the box is no longer being edited.
+            return False
+        self._kernel_echo[key] = value
+        _apply_to_widget(widget, value)
+        return True
+
+    def forget_kernel_echo(self, *keys):
+        """Drop remembered values, so the next reply re-fills those widgets.
+
+        Used after an Apply, where the kernel's answer is the authority on
+        what was actually accepted.
+        """
+        if self._kernel_echo is None:
+            return
+        for key in keys or list(self._kernel_echo):
+            self._kernel_echo.pop(key, None)
 
     #: Set by MainWindow to a callable running code *visibly* in the console.
     #: Used for anything with real-world consequence -- a diffractometer move,

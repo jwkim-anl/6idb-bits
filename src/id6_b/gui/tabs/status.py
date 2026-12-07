@@ -198,14 +198,12 @@ class StatusTab(BaseTab):
         proposal_row.addWidget(self._md_button)
         form.addRow("Proposal:", proposal_row)
 
-        # Said here rather than left to be discovered next session: both keys
-        # are rewritten at every startup, so this group cannot be the whole
-        # answer for a change meant to last.
+        # Said here rather than left to be discovered next session: the two
+        # keys behave differently, and only one of them lasts.
         hint = QLabel(
-            "Applies to runs from now on.  Both are reset at the next session "
-            "start -- proposal_id from iconfig.yml's RUN_ENGINE: "
-            "DEFAULT_METADATA:, login_id from the login -- so edit iconfig.yml "
-            "to change them for good."
+            "Applies to runs from now on.  proposal_id is remembered for the "
+            "next session; login_id is recomputed from the login at every "
+            "start, so edit iconfig.yml to change that one."
         )
         hint.setWordWrap(True)
         hint.setEnabled(False)

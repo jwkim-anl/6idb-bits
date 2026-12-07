@@ -26,11 +26,9 @@ from apsbits.core.run_engine_init import init_RE
 # Utility functions
 from apsbits.utils.aps_functions import aps_dm_setup
 from apsbits.utils.aps_functions import host_on_aps_subnet
-from apsbits.utils.baseline_setup import setup_baseline_stream
 
 # Configuration functions
 from apsbits.utils.config_loaders import load_config
-from apsbits.utils.helper_functions import register_bluesky_magics
 from apsbits.utils.helper_functions import running_in_queueserver
 from apsbits.utils.logging_setup import configure_logging
 from hklpy2 import ConfigurationRunWrapper
@@ -63,18 +61,38 @@ oregistry.clear()
 # Configure the session with callbacks, devices, and plans.
 aps_dm_setup(iconfig.get("DM_SETUP_FILE"))
 
-# Command-line tools, such as %wa, %ct, ...
-register_bluesky_magics()
+# Command-line tools: bluesky's %wa and %ct, plus mov / movr / %ubr / %uan,
+# which -- unlike bluesky's own %mov -- run on the session RunEngine.
+from id6_b.utils.magics import register_magics  # noqa: E402
+
+register_magics()
 
 # Bluesky initialization block
 # Instrument = ...
 # oregistry = ...
 # oregistry.clear()
 bec, peaks = init_bec_peaks(iconfig)
+# The fly plans' per-line bookkeeping (plans/flyscan.py) is for the analysis,
+# not something to plot after every fly scan.
+if bec is not None and "fly_lines" not in bec.noplot_streams:
+    bec.noplot_streams.append("fly_lines")
 cat = init_catalog(iconfig)
 RE, sd = init_RE(iconfig, bec_instance=bec, cat_instance=cat)
 RE.md["versions"]["hklpy2"] = hklpy2.__version__
 RE.md["versions"]["hkl_soleil"] = libhkl.VERSION
+
+# Seed metadata that must survive a restart.  init_RE() loads the stored RE.md
+# and then unconditionally applies RUN_ENGINE.DEFAULT_METADATA over the top
+# (apsbits/core/run_engine_init.py:111-112), so a key listed there can never
+# persist -- which is why proposal_id was moved out of it and into
+# INITIAL_METADATA.  setdefault fills it in on a working directory that has no
+# .re_md_dict.yml yet and leaves a value carried over from the last session
+# alone.  login_id is not here: re_metadata() recomputes it from the login on
+# every start, by design.
+for _key, _value in (
+    iconfig.get("RUN_ENGINE", {}).get("INITIAL_METADATA") or {}
+).items():
+    RE.md.setdefault(_key, _value)
 
 # Populate run_engine module so plans can access RE without circular imports.
 import id6_b.utils.run_engine as _re_module  # noqa: E402
@@ -83,6 +101,11 @@ _re_module.RE = RE
 _re_module.bec = bec
 _re_module.peaks = peaks
 _re_module.cat = cat
+_re_module.sd = sd
+
+from id6_b.utils.device_loader import connect_device  # noqa: F401, E402
+from id6_b.utils.device_loader import connect_devices  # noqa: E402
+from id6_b.utils.device_loader import remove_device  # noqa: F401, E402
 
 # NeXus writer — imported for use by local_scans (subscribed per-scan, not globally).
 from .callbacks.nexus_data_file_writer import nxwriter  # noqa: F401, E402
@@ -119,26 +142,14 @@ RE(make_devices(clear=False, file="devices.yml"))  # Create the devices.
 if host_on_aps_subnet():
     RE(make_devices(clear=False, file="devices_aps_only.yml"))
 
-# Apply each device's own default configuration.  apsbits' make_devices() does
-# NOT do this, and skipping it leaves LocalScalerCH with its unnamed channels
-# at the default Kind.hinted|normal -- their empty EPICS names then reach the
-# descriptor and every scan that reads the scaler dies with
-# "ValidationError: '' does not match any of the regexes".
-# Runs before setup_baseline_stream() so baseline devices are already
-# configured when they are first read.
-for _device in oregistry.all_devices:
-    _apply_defaults = getattr(_device, "default_settings", None)
-    if callable(_apply_defaults):
-        try:
-            _apply_defaults()
-        except Exception:  # noqa: BLE001 - one bad device must not stop startup
-            logger.exception("default_settings() failed for '%s'.", _device.name)
-        else:
-            logger.debug("Applied default_settings() for '%s'.", _device.name)
-
-# Setup baseline stream with connect=False is default
-# Devices with the label 'baseline' will be added to the baseline stream.
-setup_baseline_stream(sd, oregistry, connect=False)
+# Wait for every device, apply its default_settings() and add the connected
+# "baseline"-labelled ones to the baseline stream.  Replaces apsbits'
+# setup_baseline_stream(connect=False), which added them whether or not their
+# IOC answered -- and the baseline is read as each run opens, so one dead IOC
+# failed every scan.  A device that does not connect stays in oregistry (the
+# imports below resolve devices out of it) and can rejoin with
+# connect_device(name).  See utils/device_loader.py.
+connect_devices()
 
 from id6_b.utils.counters_class import counters  # noqa: F401, E402
 from id6_b.plans.local_scans import (  # noqa: F401, E402
@@ -174,9 +185,53 @@ from id6_b.plans.pva_streaming import (  # noqa: F401, E402
     pva_streaming_setup,
 )
 
+from id6_b.plans.flyscan import (  # noqa: F401, E402
+    flygrid,
+    flylup,
+    flyrel_grid,
+    flyscan,
+    flyscan_preview,
+    flyscan_wait,
+)
+from id6_b.utils.flyscan_analysis import (  # noqa: F401, E402
+    frame_positions,
+)
+
 from id6_b.plans.hkl_pv_sync import (  # noqa: F401, E402
     hkl_pv,
     hkl_pv_setup,
+)
+
+from id6_b.devices.pol_analyzer import (  # noqa: F401, E402
+    analyzer_calc,
+    analyzer_calibrate,
+    analyzer_setup,
+)
+from id6_b.devices.beam_control import (  # noqa: F401, E402
+    feedback_is_on,
+    feedback_off,
+    feedback_on,
+)
+
+from id6_b.plans.mirrors import (  # noqa: F401, E402
+    double_mirror,
+    double_mirror_setup,
+    mirror2_y,
+    mirror_strip,
+    mirror_y,
+)
+
+from id6_b.plans.shutter_plans import (  # noqa: F401, E402
+    close_b_shutter,
+    close_b_shutter_plan,
+    open_b_shutter,
+    open_b_shutter_plan,
+    wait_for_searched,
+)
+
+from id6_b.suspenders.shutter_suspenders import (  # noqa: F401, E402
+    shutter_suspend,
+    shutter_suspend_setup,
 )
 
 # The spec-like console API for hklpy2 -- wh, ca, br, ubr, setmode, setaz,
@@ -198,3 +253,17 @@ for dname in ["psic"]:
 # before the channels are guaranteed connected, and waiting for them would
 # add seconds to every session start whenever that IOC is down.
 hkl_pv.start()
+
+# Hold a scan while either station shutter is closed, and resume it when both
+# are open again.  After make_devices(), since it resolves station_shutters
+# out of oregistry.  A shutter IOC that is down must not abort the session,
+# so this follows the default_settings() loop's stance: log it and carry on --
+# but say so loudly, because an unprotected session looks exactly like a
+# protected one until the beam goes away.
+try:
+    shutter_suspend.install()
+except Exception:  # noqa: BLE001 - a down IOC must not stop startup
+    logger.exception(
+        "Could not arm the shutter hold; scans will NOT pause when a shutter "
+        "closes. Re-arm with shutter_suspend_setup() once the IOC is back."
+    )

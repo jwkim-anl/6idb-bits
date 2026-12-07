@@ -54,10 +54,16 @@ KINDS_EXPR = "_gui_detector_kinds()"
 #: Devices recorded alongside the detectors (``counters.extra_devices``).
 EXTRAS_KEY = "detector_extras"
 EXTRAS_EXPR = "_gui_extra_devices()"
+#: The same list, polled once a second so an external change is noticed.
+EXTRAS_POLL_KEY = "detector_extras"
 ADDABLE_KEY = "detector_addable"
 ADDABLE_EXPR = "_gui_addable_devices()"
 #: Kinds of the signals belonging to the extra devices.
 EXTRA_KINDS_KEY = "detector_extra_kinds"
+
+#: Offered spellings for where a scan leaves the transmission.  The combo is
+#: editable, so a number can be typed instead; the kernel parses all four.
+ATTEN_AFTER_CHOICES = ("closed", "min", "keep")
 
 #: Automatic attenuation settings (see ``gui/atten_bridge.py``).
 ATTEN_KEY = "detector_attenuation"
@@ -66,6 +72,10 @@ ATTEN_EXPR = "_gui_atten_state()"
 #: PVA streaming cache settings (see ``gui/pva_bridge.py``).
 PVA_KEY = "detector_pva"
 PVA_EXPR = "_gui_pva_state()"
+
+#: Polarization analyzer energy tracking (see ``gui/tracking_bridge.py``).
+#: Polled, so a change from the console or analyzer_setup() shows up here.
+ANALYZER_KEY = "detector_analyzer"
 
 #: Caps on the attenuation entry boxes.  Uncapped, a ``QGridLayout`` column
 #: with a stretch factor hands its widget the whole surplus, so a box holding
@@ -172,12 +182,14 @@ class DetectorsTab(BaseTab):
         self._editors = {}  # (device, channel) -> _KindRow
         self._extra_editors = {}  # same, for extra-device signals
         self._kernel_idle = False
-        # The attenuation fields are filled from the kernel once and then left
-        # alone.  They are on the 1 Hz poll like everything else here, and
-        # rewriting them on every reply would pull the text out from under
-        # whoever is typing in them.
+        # The attenuation and PVA fields follow the kernel through
+        # BaseTab.follow_kernel: an unchanged answer leaves them alone so
+        # typing survives the 1 Hz poll, a changed one is somebody else's
+        # doing and is shown.
         self._atten_loaded = False
-        self._pva_loaded = False  # same, for the PVA streaming fields
+        self._pva_loaded = False
+        #: Last extras list seen, so the tree is rebuilt only when it moved.
+        self._extras_signature = None
 
         self._tree = QTreeWidget()
         self._tree.setColumnCount(FIRST_KIND_COLUMN + len(KIND_CHOICES))
@@ -219,6 +231,7 @@ class DetectorsTab(BaseTab):
         self._groups = [
             channels,
             self._build_extras_group(),
+            self._build_analyzer_group(),
             self._build_attenuation_group(),
             self._build_pva_group(),
         ]
@@ -231,6 +244,141 @@ class DetectorsTab(BaseTab):
         layout.addWidget(self._groups[0], 1)
         for group in self._groups[1:]:
             layout.addWidget(group)
+
+    def _build_analyzer_group(self):
+        """The polarization analyzer's crystal and its energy tracking.
+
+        Here because the analyzer is in front of the point detector: its
+        crystal decides what the detector sees, and tracking decides whether
+        that stays true through an energy scan.
+        """
+        box = QGroupBox("Polarization analyzer energy tracking")
+        outer = QVBoxLayout(box)
+        caption = QLabel(
+            "With tracking on, moving or scanning energy — mv(energy, …), "
+            "ascan(energy, …) — also drives tha and ttha to the Bragg angles "
+            "for the analyzer crystal: tha = asin(λ/2d), ttha = 2·tha. "
+            "Tracking needs the d-spacing, and is off at every session start. "
+            "thp (sigma/pi) is not moved."
+        )
+        caption.setWordWrap(True)
+        outer.addWidget(caption)
+
+        self._analyzer_tracking = QCheckBox("Analyzer follows the energy")
+        outer.addWidget(self._analyzer_tracking)
+
+        grid = QGridLayout()
+        for column in range(4):
+            grid.setColumnStretch(column, 0)
+        grid.setColumnStretch(4, 1)
+
+        self._analyzer_d = QLineEdit()
+        self._analyzer_d.setMaximumWidth(ATTEN_VALUE_WIDTH)
+        self._analyzer_d.setToolTip("Analyzer crystal d-spacing, in angstroms.")
+        grid.addWidget(QLabel("d-spacing"), 0, 0)
+        grid.addWidget(self._analyzer_d, 0, 1)
+        grid.addWidget(QLabel("Å"), 0, 2)
+
+        self._analyzer_crystal = QLineEdit()
+        self._analyzer_crystal.setMaximumWidth(ATTEN_NAME_WIDTH)
+        self._analyzer_crystal.setToolTip(
+            "A label for the crystal and reflection, e.g. Cu 220. Recorded "
+            "with every run."
+        )
+        grid.addWidget(QLabel("Crystal"), 1, 0)
+        grid.addWidget(self._analyzer_crystal, 1, 1, 1, 4)
+
+        self._analyzer_now = value_label()
+        self._analyzer_now.setWordWrap(True)
+        grid.addWidget(QLabel("Now"), 2, 0)
+        grid.addWidget(self._analyzer_now, 2, 1, 1, 4)
+
+        self._analyzer_target = value_label()
+        self._analyzer_target.setWordWrap(True)
+        self._analyzer_target.setToolTip(
+            "Where tracking would put tha and ttha at the present beamline "
+            "energy. analyzer_calibrate() relabels the motors to these "
+            "values when sitting on the analyzer peak."
+        )
+        grid.addWidget(QLabel("Bragg"), 3, 0)
+        grid.addWidget(self._analyzer_target, 3, 1, 1, 4)
+        outer.addLayout(grid)
+
+        row = QHBoxLayout()
+        self._analyzer_status = QLabel("Waiting for the session…")
+        self._analyzer_status.setWordWrap(True)
+        row.addWidget(self._analyzer_status, 1)
+        self._analyzer_apply = QPushButton("Apply")
+        self._analyzer_apply.clicked.connect(self._apply_analyzer)
+        self._analyzer_apply.setEnabled(False)
+        row.addWidget(self._analyzer_apply)
+        outer.addLayout(row)
+        return box
+
+    def _show_analyzer(self, state):
+        """Render the analyzer state, or the kernel's refusal."""
+        if state.get("available") is False:
+            self._analyzer_status.setText(
+                str(state.get("error") or "The analyzer is not available.")
+            )
+            return
+        if state.get("error"):
+            # A refused apply: keep what was typed so it can be corrected.
+            self._analyzer_status.setText(str(state["error"]))
+            return
+
+        def _fmt(value, spec=".4f"):
+            return format(value, spec) if isinstance(value, (int, float)) else "—"
+
+        d = state.get("d_spacing")
+        self.follow_kernel(
+            "analyzer.tracking", self._analyzer_tracking, bool(state.get("tracking"))
+        )
+        self.follow_kernel(
+            "analyzer.d_spacing",
+            self._analyzer_d,
+            f"{d:g}" if isinstance(d, (int, float)) else "",
+        )
+        self.follow_kernel(
+            "analyzer.crystal", self._analyzer_crystal, state.get("crystal") or ""
+        )
+        self._analyzer_now.setText(
+            f"thp {_fmt(state.get('thp'))}   tha {_fmt(state.get('tha'))}   "
+            f"ttha {_fmt(state.get('ttha'))}"
+        )
+        target = state.get("target")
+        energy = state.get("beam_energy")
+        if isinstance(target, list) and len(target) == 2:
+            self._analyzer_target.setText(
+                f"tha {_fmt(target[0])}   ttha {_fmt(target[1])}   "
+                f"at {_fmt(energy)} keV"
+            )
+        else:
+            self._analyzer_target.setText(
+                state.get("target_error") or "Set the d-spacing to see the angles."
+            )
+        if not d:
+            self._analyzer_status.setText("d-spacing not set — tracking unavailable.")
+        elif state.get("tracking"):
+            self._analyzer_status.setText("Tracking the energy.")
+        else:
+            self._analyzer_status.setText("Not tracking.")
+
+    def _apply_analyzer(self):
+        """Send d-spacing, crystal and tracking through analyzer_setup."""
+        if self.poller is None:
+            self._analyzer_status.setText("Could not reach the kernel.")
+            return
+        values = {
+            "d_spacing": self._analyzer_d.text().strip(),
+            "crystal": self._analyzer_crystal.text().strip(),
+            "tracking": self._analyzer_tracking.isChecked(),
+        }
+        self.forget_kernel_echo(
+            "analyzer.tracking", "analyzer.d_spacing", "analyzer.crystal"
+        )
+        self.request({ANALYZER_KEY: f"_gui_analyzer_set({values!r})"})
+        self._analyzer_status.setText("Applying…")
 
     def _build_attenuation_group(self):
         """Threshold-driven filter transmission control during scans.
@@ -249,7 +397,9 @@ class DetectorsTab(BaseTab):
             "until the watched channel is inside the window. Rejected "
             "readings are discarded, so only the accepted one is "
             "recorded. A point that cannot be brought into range is "
-            "accepted as it stands."
+            "accepted as it stands. When the scan ends the transmission is "
+            "left where \u201cAfter a scan\u201d says, so the detector is "
+            "not left facing the beam at the last point\u2019s setting."
         )
         caption.setWordWrap(True)
         outer.addWidget(caption)
@@ -326,6 +476,24 @@ class DetectorsTab(BaseTab):
         self._atten_counter.setMaximumWidth(ATTEN_NAME_WIDTH)
         grid.addWidget(QLabel("Frame counter"), 3, 0)
         grid.addWidget(self._atten_counter, 3, 1, 1, 4)
+
+        # Editable, so a particular transmission can be typed in place of one
+        # of the three words -- the kernel parses all four spellings.
+        self._atten_after = QComboBox()
+        self._atten_after.setEditable(True)
+        self._atten_after.addItems(list(ATTEN_AFTER_CHOICES))
+        self._atten_after.setToolTip(
+            "Where the filters are left when a scan ends — on a clean finish, "
+            "on an error and on a Ctrl-C abort alike.\n"
+            "closed: every absorber in (min_transmission, 1e-10 by default), "
+            "so the detector is covered whatever you do next.\n"
+            "min: the most attenuated transmission this scan actually ran at.\n"
+            "keep: leave them wherever the last point left them.\n"
+            "Or type a transmission, e.g. 1e-6."
+        )
+        self._atten_after.setMaximumWidth(ATTEN_NAME_WIDTH)
+        grid.addWidget(QLabel("After a scan"), 4, 0)
+        grid.addWidget(self._atten_after, 4, 1, 1, 4)
 
         outer.addLayout(grid)
 
@@ -483,8 +651,15 @@ class DetectorsTab(BaseTab):
 
     def on_kernel_state(self, state):
         """Track idleness; Kind must not be changed during a scan."""
+        was_idle = self._kernel_idle
         self._kernel_idle = state == "idle"
         if state == "idle" and not self._rows:
+            self.refresh()
+        elif state == "idle" and not was_idle:
+            # Every busy->idle edge -- a console command is one.  Not enough
+            # on its own for an MCP op, which goes busy->idle inside a single
+            # poll interval so no edge is ever observed; that is what the
+            # polled EXTRAS_POLL_KEY signature above is for.
             self.refresh()
         if state == "dead":
             self._status.setText("Kernel is not running.")
@@ -492,6 +667,18 @@ class DetectorsTab(BaseTab):
 
     def on_kernel_values(self, values):
         """Consume kind, extras, addable-device and action replies."""
+        # The extras list arrives on every poll.  Rebuild the tree only when
+        # it actually changed: an MCP add_extra_device produces no observable
+        # busy->idle edge, and rebuilding unconditionally would throw away an
+        # unapplied Kind selection once a second.
+        polled = values.get(EXTRAS_POLL_KEY)
+        if isinstance(polled, list):
+            signature = tuple(str(name) for name in polled)
+            if self._extras_signature is None:
+                self._extras_signature = signature
+            elif signature != self._extras_signature:
+                self._extras_signature = signature
+                self.refresh()
         rows = values.get(KINDS_KEY)
         extra_rows = values.get(EXTRA_KINDS_KEY)
         if isinstance(rows, list):
@@ -513,6 +700,9 @@ class DetectorsTab(BaseTab):
         streaming = values.get(PVA_KEY)
         if isinstance(streaming, dict):
             self._show_pva(streaming)
+        analyzer = values.get(ANALYZER_KEY)
+        if isinstance(analyzer, dict):
+            self._show_analyzer(analyzer)
 
     # -- automatic attenuation ---------------------------------------------
 
@@ -553,6 +743,10 @@ class DetectorsTab(BaseTab):
             (self._atten_signal, "channels"),
             (self._atten_counter, "counter_channels"),
         ):
+            if key not in state:
+                # The cheap polled form omits these; only a full read (the
+                # Reload button) is entitled to change what the combo offers.
+                continue
             names = _names(key)
             # Refresh the offered names without disturbing what is typed:
             # setCurrentText on an editable combo only writes the line edit.
@@ -564,24 +758,40 @@ class DetectorsTab(BaseTab):
                 combo.setCurrentText(typed)
                 combo.blockSignals(False)
 
-        if not self._atten_loaded:
-            self._atten_loaded = True
-            self._atten_enabled.setChecked(bool(state.get("enabled")))
-            self._atten_signal.setCurrentText(state.get("signal") or "")
-            self._atten_counter.setCurrentText(state.get("counter_signal") or "")
-            self._atten_factor.setText(str(state.get("factor") or "auto"))
-            for widget, key in (
-                (self._atten_low, "low"),
-                (self._atten_high, "high"),
-                (self._atten_tries, "max_tries"),
-            ):
-                value = state.get(key)
-                widget.setText("" if value is None else f"{value:g}")
+        self._atten_loaded = True
+        self.follow_kernel(
+            "atten.enabled", self._atten_enabled, bool(state.get("enabled"))
+        )
+        self.follow_kernel(
+            "atten.signal", self._atten_signal, state.get("signal") or ""
+        )
+        self.follow_kernel(
+            "atten.counter", self._atten_counter, state.get("counter_signal") or ""
+        )
+        self.follow_kernel(
+            "atten.factor", self._atten_factor, str(state.get("factor") or "auto")
+        )
+        self.follow_kernel(
+            "atten.after", self._atten_after, str(state.get("after_scan") or "keep")
+        )
+        for widget, key in (
+            (self._atten_low, "low"),
+            (self._atten_high, "high"),
+            (self._atten_tries, "max_tries"),
+        ):
+            value = state.get(key)
+            self.follow_kernel(
+                f"atten.{key}", widget, "" if value is None else f"{value:g}"
+            )
 
         transmission = state.get("transmission")
         where = "" if transmission is None else f"  Transmission {transmission:g}."
+        after = state.get("after_scan_summary")
         if state.get("ready"):
-            self._atten_status.setText(f"Armed, watching {state['signal']}.{where}")
+            ends = f"  Scans end {after}." if after else ""
+            self._atten_status.setText(
+                f"Armed, watching {state['signal']}.{where}{ends}"
+            )
         elif state.get("enabled"):
             self._atten_status.setText(f"Enabled but not configured.{where}")
         else:
@@ -595,6 +805,7 @@ class DetectorsTab(BaseTab):
             "signal": self._atten_signal.currentText().strip(),
             "counter_signal": self._atten_counter.currentText().strip(),
             "factor": self._atten_factor.text().strip() or "auto",
+            "after_scan": self._atten_after.currentText().strip() or "keep",
         }
         for key, widget in (
             ("low", self._atten_low),
@@ -615,6 +826,9 @@ class DetectorsTab(BaseTab):
             self._atten_status.setText("Could not reach the kernel.")
             return
         self._atten_loaded = False
+        self.forget_kernel_echo(
+            *[k for k in (self._kernel_echo or {}) if k.startswith("atten.")]
+        )
         self.request({ATTEN_KEY: f"_gui_atten_set({values!r})"})
         self._atten_status.setText("Applying…")
 
@@ -656,13 +870,19 @@ class DetectorsTab(BaseTab):
             self._update_apply_enabled()
             return
 
-        if not self._pva_loaded:
-            self._pva_loaded = True
-            self._pva_enabled.setChecked(bool(state.get("enabled")))
-            self._pva_tilde.setChecked(bool(state.get("use_tilde")))
-            self._pva_format.setText(str(state.get("name_format") or ""))
-            delay = state.get("stop_delay")
-            self._pva_delay.setText("" if delay is None else f"{delay:g}")
+        # Follow the kernel whenever *it* changed -- an arm from the console
+        # or from an MCP client has to reach the screen -- while an unchanged
+        # answer leaves the boxes alone so typing survives the 1 Hz poll.
+        self._pva_loaded = True
+        delay = state.get("stop_delay")
+        self.follow_kernel("pva.enabled", self._pva_enabled, bool(state.get("enabled")))
+        self.follow_kernel("pva.tilde", self._pva_tilde, bool(state.get("use_tilde")))
+        self.follow_kernel(
+            "pva.format", self._pva_format, str(state.get("name_format") or "")
+        )
+        self.follow_kernel(
+            "pva.delay", self._pva_delay, "" if delay is None else f"{delay:g}"
+        )
 
         path = state.get("file_path")
         name = state.get("file_name")
@@ -739,6 +959,9 @@ class DetectorsTab(BaseTab):
             self._pva_status.setText("Could not reach the kernel.")
             return
         self._pva_loaded = False
+        self.forget_kernel_echo(
+            *[k for k in (self._kernel_echo or {}) if k.startswith("pva.")]
+        )
         self.request({PVA_KEY: f"_gui_pva_set({values!r})"})
         self._pva_status.setText("Applying…")
 
@@ -856,6 +1079,9 @@ class DetectorsTab(BaseTab):
         # is already under way, so this waits for idle too.
         self._pva_apply.setEnabled(self._kernel_idle)
         self._pva_apply.setToolTip(waiting)
+        # Changing tracking mid-scan would change an energy scan under way.
+        self._analyzer_apply.setEnabled(self._kernel_idle)
+        self._analyzer_apply.setToolTip(waiting)
         if not self._rows:
             return
         if not changes:

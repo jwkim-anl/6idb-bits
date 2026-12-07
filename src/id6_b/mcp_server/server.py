@@ -444,12 +444,28 @@ def _add_tools(mcp, session):
         detectors: list = None,
         fixq: bool = False,
         allow_large_move: bool = False,
+        snake: bool = False,
+        exposure: float = None,
     ) -> dict:
         """Ask the operator to run a scan.
 
         *plan* is one of: ``count`` (no axes -- just repeat readings),
         ``ascan`` (absolute), ``lup`` (relative to where the axes are now),
-        ``grid_scan`` and ``rel_grid_scan`` (a mesh).
+        ``grid_scan`` and ``rel_grid_scan`` (a mesh) -- or a **fly plan**:
+        ``flyscan`` / ``flylup`` (one axis, absolute / relative) and
+        ``flygrid`` / ``flyrel_grid`` (two axes: the first is stepped, the
+        second flown along each line).
+
+        A fly plan drives one EPICS motor at constant speed while the Lambda
+        250K takes frames continuously.  Its *points* (or the fly axis's
+        ``"points"`` in a grid) are frames, and *time* is the **period**
+        between frames, positive only.  *exposure* (seconds, at most the
+        period) is optional; *snake* flies every other grid line backwards.
+        No *detectors* or *fixq*.  The fly axis must be an EPICS motor (see
+        ``class`` in list_axes); the speed ``|stop-start| / (frames*period)``
+        must lie between the motor's ``.VBAS`` and ``.VELO``, and the motor
+        travels a little past both ends, which must be inside its soft limits
+        -- a refusal says which knob to turn.
 
         *axes* is a list of ``{"axis": path, "start": number, "stop": number}``,
         with a per-axis ``"points"`` for the two grid plans; the trajectory
@@ -476,6 +492,8 @@ def _add_tools(mcp, session):
             detectors=detectors,
             fixq=fixq,
             allow_large_move=allow_large_move,
+            snake=snake,
+            exposure=exposure,
         )
 
     @mcp.tool()
@@ -611,6 +629,13 @@ def _add_tools(mcp, session):
           to move before concluding the filter bank cannot step further.
           Raise it for a slow bank; too small a value ends the retake loop
           after one adjustment.
+        - ``after_scan`` -- where the filters are left when a scan ends, on a
+          clean finish, on an error and on a Ctrl-C abort alike.
+          ``"closed"`` (the default) parks at *min_transmission*, every
+          absorber in, so the detector is covered whatever happens next;
+          ``"min"`` parks at the most attenuated transmission that scan
+          actually ran at; a number parks at that transmission; ``"keep"``
+          leaves them where the last point left them.
         - ``settle``, ``min_transmission``, ``max_transmission``, ``enabled``.
 
         A point that cannot be brought into range -- already wide open and
@@ -652,6 +677,271 @@ def _add_tools(mcp, session):
         read.
         """
         return session.status()
+
+    # -- the beamline's own hardware: every one of these only *requests* ----
+
+    @mcp.tool()
+    def get_mirrors() -> dict:
+        """Report the double-bounce mirror pair.
+
+        Strip tables for both mirrors with their nominal ``x_avg`` (editable,
+        and remembered between sessions), which strip each is on now, the
+        pitch and height of both, the ``mirr1.bender`` position with its soft
+        limits, and the tracking settings.
+
+        Mirror1 pitched by ``theta`` deflects the beam by *twice* that, so
+        mirror2 sits at ``mirror1.y_avg + 2*theta*1590/1000 + offset`` with
+        ``theta`` in mrad, pitched ``-theta``.  ``target`` is where mirror2
+        would go for mirror1's present position -- compare it with mirror2's
+        actual place to see whether the pair is on the formula.
+        """
+        return session_call("get_mirrors")
+
+    @mcp.tool()
+    def request_mirror_strip(
+        mirror: str, strip: str, allow_large_move: bool = False
+    ) -> dict:
+        """Ask the operator to move one mirror to a named coating strip.
+
+        *mirror* is ``"mirror1"`` or ``"mirror2"``; *strip* is one of the
+        names get_mirrors reports for it.  The strips are **independent** --
+        this never moves the other mirror, so pair them yourself if that is
+        what is wanted.
+
+        Resolved to an absolute ``x_avg`` before it is parked, so the
+        operator approves a number.  **Returns before anything moves**; poll
+        get_request_status and do not send it again.
+        """
+        return session_call(
+            "request_mirror_strip",
+            mirror=mirror,
+            strip=strip,
+            allow_large_move=allow_large_move,
+        )
+
+    @mcp.tool()
+    def request_mirror_y(
+        angle: float = None,
+        y_avg: float = None,
+        track: bool = None,
+        allow_large_move: bool = False,
+    ) -> dict:
+        """Ask to move mirror1's pitch (mrad) and height (mm).
+
+        Either argument may be left out and keeps its present value.  With
+        tracking on -- the default, see get_mirrors -- mirror2's angle and
+        height are computed now and go in the same approved move, so all four
+        axes arrive together.  Pass ``track=false`` to move mirror1 alone.
+
+        **Returns before anything moves.**
+        """
+        return session_call(
+            "request_mirror_y",
+            angle=angle,
+            y_avg=y_avg,
+            track=track,
+            allow_large_move=allow_large_move,
+        )
+
+    @mcp.tool()
+    def request_mirror2_y(
+        angle: float = None, y_avg: float = None, allow_large_move: bool = False
+    ) -> dict:
+        """Ask to move mirror2's pitch and height on their own.
+
+        For aligning the second mirror by hand.  If tracking is on the
+        request still goes through, but the banner warns that the next
+        mirror1 move will overwrite it -- turn tracking off first with
+        set_mirror_settings if the change is meant to last.
+
+        **Returns before anything moves.**
+        """
+        return session_call(
+            "request_mirror2_y",
+            angle=angle,
+            y_avg=y_avg,
+            allow_large_move=allow_large_move,
+        )
+
+    @mcp.tool()
+    def request_bender(
+        step: float = None, position: float = None, allow_large_move: bool = False
+    ) -> dict:
+        """Ask to bend mirror1: *step* to nudge, *position* to go somewhere.
+
+        Give exactly one.  A step is resolved against the readback at request
+        time, so what is parked and guarded is the absolute target it would
+        reach -- get_mirrors reports the present position and the soft
+        limits.
+
+        **Returns before anything moves.**
+        """
+        return session_call(
+            "request_bender",
+            step=step,
+            position=position,
+            allow_large_move=allow_large_move,
+        )
+
+    @mcp.tool()
+    def request_shutter(action: str) -> dict:
+        """Ask the operator to open or close the B-station shutter.
+
+        *action* is ``"open"`` or ``"close"``.  Gated like a move, because it
+        is at least as consequential as one.
+
+        **Opening waits for the hutch search.**  If the hutch is not searched
+        the approved command blocks until someone searches it, holding the
+        session -- the banner says so.  Closing does not wait, and leaves the
+        scan hold off while the shutter is shut (it re-arms on the next
+        open), so the next plan is not blocked.
+
+        **Returns before anything happens**; poll get_request_status.
+        """
+        return session_call("request_shutter", action=action)
+
+    # -- settings: these act at once, like set_mode and set_attenuation -----
+
+    @mcp.tool()
+    def get_feedback() -> dict:
+        """Report the beam-position feedback flag, and whether it is running.
+
+        Two different questions.  ``feedback_on`` is the flag you set;
+        ``feedback_active`` is the beamline's Feedback Calc output, which also
+        depends on conditions this package does not own -- ``calc`` is the
+        expression.  Requested but not running is a normal state and means one
+        of the other conditions is unmet, not that the flag failed.
+        """
+        return session_call("get_feedback")
+
+    @mcp.tool()
+    def set_feedback(on: bool) -> dict:
+        """Turn beam-position feedback on or off.  Takes effect at once.
+
+        Not parked for approval: it is a flag, of the same standing as
+        set_mode.  It is written immediately, printed to the console and
+        visible in the GUI's Beam control tab.  Setting it on does not
+        guarantee feedback runs -- see get_feedback.
+        """
+        return session_call("set_feedback", on=on)
+
+    @mcp.tool()
+    def set_mirror_settings(values: dict) -> dict:
+        """Change mirror tracking, the height offset, or a strip position.
+
+        *values* may carry ``tracking`` (bool), ``offset`` (mm, added to
+        mirror2's computed height) and ``strips`` -- a mapping of mirror name
+        to {strip name: position in mm}.  Anything left out keeps what it
+        has.  Nothing moves: this changes where a later approved move would
+        go.
+
+        Strip positions and the offset are a calibration and are remembered
+        between sessions, so a wrong value here outlives the session.
+        """
+        return session_call("set_mirror_settings", values=values)
+
+    @mcp.tool()
+    def get_pva() -> dict:
+        """Report the PVA streaming cache: armed flag, file name, readbacks."""
+        return session_call("get_pva")
+
+    @mcp.tool()
+    def set_pva(values: dict) -> dict:
+        """Arm or disarm the PVA streaming cache, or change its file naming.
+
+        *values* may carry ``enabled``, ``name_format``, ``stop_delay`` and
+        ``use_tilde``.  The cache is started before a scan and stopped after
+        it; arming changes what the *next* scan does, nothing now.
+        """
+        return session_call("set_pva", values=values)
+
+    @mcp.tool()
+    def get_shutter_hold() -> dict:
+        """Report the shutter hold, and whether each station shutter is shut.
+
+        The hold pauses a scan while a station shutter is closed and resumes
+        it when both are open, so a beam dump costs the points it lasted
+        rather than the whole scan.
+        """
+        return session_call("get_shutter_hold")
+
+    @mcp.tool()
+    def set_shutter_hold(values: dict) -> dict:
+        """Arm, bypass or retime the shutter hold.
+
+        *values* may carry ``enabled`` (bool) and ``settle`` (seconds to wait
+        after a shutter reopens before resuming).
+
+        **Turning it off removes a protection**: a scan will then carry on
+        through a beam dump and record points with no beam that are
+        indistinguishable from real data afterwards.  Say so when you do it.
+        The bypass applies to the next scan, not to one already held.
+        """
+        return session_call("set_shutter_hold", values=values)
+
+    @mcp.tool()
+    def get_extra_devices() -> dict:
+        """Report the devices recorded at every scan point, and what may be added.
+
+        Extras are read at each point but skip the detector configuration, so
+        this is where a thermometer or a source meter goes -- putting one in
+        the detector list instead raises ``AttributeError: preset_monitor``.
+        """
+        return session_call("get_extra_devices")
+
+    @mcp.tool()
+    def add_extra_device(name: str) -> dict:
+        """Record *name* at every scan point, from the next scan onward."""
+        return session_call("add_extra_device", name=name)
+
+    @mcp.tool()
+    def remove_extra_device(name: str) -> dict:
+        """Stop recording *name* at every scan point."""
+        return session_call("remove_extra_device", name=name)
+
+    @mcp.tool()
+    def list_hkl_configs(
+        source: str = "file", limit: int = 15, device: str = "psic_sim"
+    ) -> dict:
+        """List saved orientations: ``source="file"`` or ``source="scan"``.
+
+        Files are ``*_6idb_config.yml`` in the session's working directory.
+        Scans are previous runs that saved a diffractometer configuration;
+        they are keyed by **uid**, not scan number, because the scan counter
+        restarts with every new SPEC file and several runs share a number.
+        """
+        return call("list_hkl_configs", device=device, source=source, limit=limit)
+
+    @mcp.tool()
+    def load_hkl_config(
+        path: str = None,
+        uid: str = None,
+        clear: bool = True,
+        device: str = "psic_sim",
+    ) -> dict:
+        """Restore an orientation from a file or from a previous scan.
+
+        Give exactly one of *path* (absolute) and *uid* (from
+        list_hkl_configs).  ``clear=True`` replaces what is there;
+        ``clear=False`` merges.
+
+        Nothing moves, but this changes where every later move goes, so it is
+        worth telling the operator.  UB is recomputed from the restored
+        reflections rather than taken from the saved matrix, and the
+        wavelength and mode are left alone.
+        """
+        return call(
+            "load_hkl_config", device=device, path=path, uid=uid, clear=clear
+        )
+
+    @mcp.tool()
+    def save_hkl_config(path: str, device: str = "psic_sim") -> dict:
+        """Write the current orientation to *path*, an absolute file name.
+
+        A relative path is refused: the session's working directory is not
+        the one this server was started in.
+        """
+        return call("save_hkl_config", device=device, path=path)
 
 
 def _server_class():

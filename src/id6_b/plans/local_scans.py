@@ -31,7 +31,9 @@ from apsbits.core.instrument_init import oregistry
 from apsbits.utils.config_loaders import get_config
 from bluesky.plan_patterns import chunk_outer_product_args
 from bluesky.plan_stubs import abs_set as bps_abs_set
+from bluesky.plan_stubs import locate
 from bluesky.plan_stubs import move_per_step, mv as bps_mv, rd
+from bluesky.plan_stubs import read as bps_read
 from bluesky.plans import count as bp_count
 from bluesky.plans import grid_scan as bp_grid_scan
 from bluesky.plans import scan
@@ -40,6 +42,7 @@ from bluesky.preprocessors import (
     reset_positions_decorator,
     subs_decorator,
 )
+from bluesky.protocols import Locatable
 from toolz import partition
 
 from ..callbacks.nexus_data_file_writer import nxwriter
@@ -47,6 +50,7 @@ from ..utils import run_engine as _re_module
 from ..utils.counters_class import counters
 from ..utils.experiment_utils import experiment
 from .auto_attenuation import attenuated_trigger_and_read
+from .auto_attenuation import attenuation_decorator
 from .auto_attenuation import attenuation_metadata
 from .auto_attenuation import auto_atten
 from .auto_attenuation import one_local_shot
@@ -55,15 +59,16 @@ from .hkl_pv_sync import hkl_pv_decorator
 from .pva_streaming import pva_metadata
 from .pva_streaming import pva_streaming_decorator
 
-try:
-    from hklpy2 import current_diffractometer
-except (ImportError, AttributeError):
-    try:
-        from hkl.user import current_diffractometer
-    except ImportError:
+from hklpy2.user import get_diffractometer
+# try:
+#     from hklpy2 import current_diffractometer
+# except (ImportError, AttributeError):
+#     try:
+#         from hkl.user import current_diffractometer
+#     except ImportError:
 
-        def current_diffractometer():
-            return None
+#         def current_diffractometer():
+#             return None
 
 
 iconfig = get_config()
@@ -87,7 +92,8 @@ flag = LocalFlag()
 def _collect_extras(args):
     """Yield extra devices to record alongside scan detectors.
 
-    Adds undulator energies when scanning the energy axis, and adds the
+    Adds the energy of every tracking device (undulator, polarization
+    analyzer) when scanning the energy axis, and adds the
     current diffractometer when scanning diffractometer motors.
     """
     extras = counters.extra_devices.copy()
@@ -95,22 +101,17 @@ def _collect_extras(args):
     energy = oregistry.find("energy", allow_none=True)
     escan_flag = energy is not None and energy in args
     if escan_flag:
-        undulators = oregistry.find("undulators", allow_none=True)
-        if undulators is None:
-            logger.warning(
-                "Undulators device not found. Will not record undulator "
-                "energy during scan."
-            )
-        else:
-            for und in (undulators.ds, undulators.us):
-                und_track = yield from rd(und.tracking)
-                if und_track:
-                    extras.append(und.energy)
+        # Every device the energy move carries along (undulator, analyzer),
+        # so each point records where they actually were.
+        for dev in energy.trackable_devices:
+            dev_track = yield from rd(dev.tracking)
+            if dev_track and dev.energy not in extras:
+                extras.append(dev.energy)
 
-    diff = current_diffractometer()
+    diff = get_diffractometer()
     huber_flag = diff is not None and diff.name in str(args)
     if huber_flag:
-        extras.append(current_diffractometer())
+        extras.append(get_diffractometer())
 
     # Record the transmission each point was taken at.  Added here, rather
     # than only on the points that were retaken, so the descriptor is the
@@ -141,7 +142,7 @@ def one_local_step(
     yield from move_per_step(step, pos_cache)
 
     if flag.fixq:
-        huber = current_diffractometer()
+        huber = get_diffractometer()
         devices_to_read += [huber]
         args = (
             huber.h,
@@ -298,6 +299,7 @@ def count(num, time, detectors=None, delay=None, per_shot=None, md=None):
 
     @hkl_pv_decorator()
     @pva_streaming_decorator()
+    @attenuation_decorator()
     @configure_counts_decorator(detectors, time)
     @extra_devices_decorator(extras)
     @subs_decorator(nxwriter.receiver)
@@ -346,11 +348,15 @@ def ascan(
 
     flag.fixq = fixq
     if fixq:
-        huber = current_diffractometer()
+        huber = get_diffractometer()
         flag.hkl_pos = {
-            huber.h: huber.h.get().setpoint,
-            huber.k: huber.k.get().setpoint,
-            huber.l: huber.l.get().setpoint,
+            # huber.h: huber.h.get().setpoint,
+            # huber.k: huber.k.get().setpoint,
+            # huber.l: huber.l.get().setpoint,
+            huber.h: huber.position.h,
+            huber.k: huber.position.k,
+            huber.l: huber.position.l,
+
         }
 
     if per_step is None and (fixq or auto_atten.ready):
@@ -379,6 +385,7 @@ def ascan(
 
     @hkl_pv_decorator()
     @pva_streaming_decorator()
+    @attenuation_decorator()
     @subs_decorator(nxwriter.receiver)
     @configure_counts_decorator(detectors, time)
     @extra_devices_decorator(extras)
@@ -473,11 +480,14 @@ def grid_scan(
 
     flag.fixq = fixq
     if fixq:
-        huber = current_diffractometer()
+        huber = get_diffractometer()
         flag.hkl_pos = {
-            huber.h: huber.h.get().setpoint,
-            huber.k: huber.k.get().setpoint,
-            huber.l: huber.l.get().setpoint,
+            # huber.h: huber.h.get().setpoint,
+            # huber.k: huber.k.get().setpoint,
+            # huber.l: huber.l.get().setpoint,
+            huber.h: huber.position.h,
+            huber.k: huber.position.k,
+            huber.l: huber.position.l,
         }
 
     if per_step is None and (fixq or auto_atten.ready):
@@ -508,6 +518,7 @@ def grid_scan(
 
     @hkl_pv_decorator()
     @pva_streaming_decorator()
+    @attenuation_decorator()
     @subs_decorator(nxwriter.receiver)
     @configure_counts_decorator(detectors, time)
     @extra_devices_decorator(extras)
@@ -522,6 +533,27 @@ def grid_scan(
         yield from nxwriter.wait_writer_plan_stub()
 
     return (yield from _inner_grid_scan())
+
+
+def _relative_origin(motor):
+    """Return the position a relative plan will offset its limits from.
+
+    Mirrors bluesky's ``__read_and_stash_a_motor``, the private stub
+    ``relative_set_wrapper`` uses to work out each motor's offset, so the
+    extents recorded here cannot disagree with the positions the plan goes on
+    to visit.  Same three cases in the same order: a ``Locatable``'s setpoint,
+    then ``.position``, then the first hinted field of a plain read.
+    """
+    if isinstance(motor, Locatable):
+        location = yield from locate(motor)
+        return 0.0 if location is None else location["setpoint"]
+    if hasattr(motor, "position"):
+        return motor.position
+    reading = yield from bps_read(motor)
+    if not reading:
+        return 0.0
+    fields = (getattr(motor, "hints", None) or {}).get("fields") or list(reading)
+    return reading[fields[0]]["value"]
 
 
 def rel_grid_scan(
@@ -549,7 +581,24 @@ def rel_grid_scan(
     """
     _md = {"plan_name": "rel_grid_scan"}
     _md.update(md or {})
-    motors = [m[0] for m in chunk_outer_product_args(args[:-1])]
+    chunks = list(chunk_outer_product_args(args[:-1]))
+    motors = [chunk[0] for chunk in chunks]
+
+    if "extents" not in _md:
+        # bluesky builds `extents` inside grid_scan out of the arguments -- and
+        # here those are *relative*, while the readback in every event is
+        # absolute.  Anything that maps a reading onto the mesh from them (this
+        # package's Scan plot tab, BEC's LiveGrid) then finds every point
+        # outside the declared range and clamps the lot into one corner cell,
+        # so the image shows a single square and the axes are labelled in
+        # offsets rather than in the positions actually visited.  Record the
+        # absolute range instead; `md` wins, since bluesky's grid_scan ends its
+        # own metadata with `_md.update(md or {})`.
+        extents = []
+        for motor, start, stop, _num, _snake in chunks:
+            origin = yield from _relative_origin(motor)
+            extents.append([origin + start, origin + stop])
+        _md["extents"] = tuple(extents)
 
     @reset_positions_decorator(motors)
     @relative_set_decorator(motors)

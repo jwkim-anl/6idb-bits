@@ -22,6 +22,11 @@ will actually go and are likewise ungated. The filters do move once it is
 armed, but only inside a scan the operator has already approved, the setting is
 visible in the Detectors tab and in every run's metadata, and each adjustment
 prints to the console.
+
+``after_scan`` is the one setting here that causes a filter move of its own --
+at the *end* of a scan, to leave the detector attenuated.  It still moves
+nothing when it is set: the write happens inside a scan the operator approved,
+in the same ``finalize`` that already runs there.
 """
 
 ATTEN_HELPERS_CODE = '''
@@ -130,8 +135,16 @@ def _gui_atten_find_signal(name):
     return None
 
 
-def _gui_atten_state():
-    """Report the automatic-attenuation settings and what it can watch."""
+def _gui_atten_state(with_channels=True):
+    """Report the automatic-attenuation settings and what it can watch.
+
+    *with_channels* False omits ``channels`` and ``counter_channels``, which
+    are the only expensive part -- each walks every signal of every selected
+    detector, and an area detector runs to thousands.  The 1 Hz poll asks for
+    the cheap form so the settings stay in step with whatever changed them;
+    the Reload button asks for the full one.  A reply *without* those keys
+    must leave the combo contents alone rather than emptying them.
+    """
     module = _gui_atten_module()
     if module is None:
         return {
@@ -149,7 +162,7 @@ def _gui_atten_state():
             transmission = None
 
     counter = settings.counter_signal
-    return {
+    state = {
         "available": True,
         "enabled": bool(settings.enabled),
         "ready": bool(settings.ready),
@@ -163,12 +176,18 @@ def _gui_atten_state():
         "move_timeout": settings.move_timeout,
         "max_tries": settings.max_tries,
         "counter_signal": getattr(counter, "name", None),
+        "after_scan": (
+            "none" if settings.after_scan is None else str(settings.after_scan)
+        ),
+        "after_scan_summary": settings.describe_after_scan(),
         "filters": getattr(filters, "name", None),
         "transmission": transmission,
-        "channels": _gui_atten_channels(),
-        "counter_channels": _gui_atten_counter_channels(),
         "summary": repr(settings),
     }
+    if with_channels:
+        state["channels"] = _gui_atten_channels()
+        state["counter_channels"] = _gui_atten_counter_channels()
+    return state
 
 
 #: Settings that are plain numbers, and the type each is read back as.
@@ -202,7 +221,7 @@ def _gui_atten_set(values):
         return {"error": "Cannot apply settings: expected a JSON object."}
 
     known = (
-        {"signal", "counter_signal", "factor", "enabled"}
+        {"signal", "counter_signal", "factor", "after_scan", "enabled"}
         | set(_GUI_ATTEN_NUMBERS)
     )
     unexpected = sorted(set(values) - known)
@@ -238,6 +257,14 @@ def _gui_atten_set(values):
                     "error": "Cannot apply settings: factor must be a number "
                     "greater than 1, or 'auto'. Got %r." % (factor,)
                 }
+
+    if "after_scan" in values:
+        # Passed through raw.  attenuation_setup parses it, so "closed",
+        # "min", a number and the several spellings of "leave it alone" mean
+        # the same thing typed at the prompt, picked in the tab or sent by an
+        # MCP client -- and anything else comes back through the ValueError
+        # branch below as a sentence rather than a traceback.
+        kwargs["after_scan"] = values["after_scan"]
 
     if "counter_signal" in values:
         wanted = values["counter_signal"]

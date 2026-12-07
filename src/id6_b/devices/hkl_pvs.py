@@ -15,6 +15,13 @@ are therefore ``kind="normal"``; the eight axis sign strings and the three beam
 components stay ``kind="omitted"``, since they are a convention the geometry
 already implies rather than a measurement.
 
+The diffractometer's present h, k, l are published too, to ``6idb:spec:H``,
+``:K`` and ``:L`` -- under ``6idb:``, **not** this device's ``6idb1:``, so their
+prefix is the ``spec_prefix`` constructor argument, set in ``devices.yml``.
+They are ``kind="omitted"``: ``psic`` already records h, k, l in every run, and
+the same numbers under a second name would only invite the question of which
+one is right.
+
 That the two waveforms survive a baseline descriptor was checked against a real
 data file, not assumed.  Baseline is a separate stream read once at open and
 once at close, so an array is described with a shape and is fine there; what it
@@ -33,6 +40,7 @@ components of the primary beam direction.
 __all__ = [
     "HklConversionPVs",
     "BEAM_DIRECTIONS",
+    "HKL_KEYS",
     "BEAM_KEYS",
     "CONVENTIONS",
     "DIRECTION_KEYS",
@@ -47,8 +55,12 @@ from logging import getLogger
 from ophyd import Component
 from ophyd import Device
 from ophyd import EpicsSignal
+from ophyd import FormattedComponent
 
 logger = getLogger(__name__)
+
+#: The three reciprocal-space coordinates published to ``<spec_prefix>spec:H/K/L``.
+HKL_KEYS = ("h", "k", "l")
 
 #: The eight axes whose direction convention is published, in report order.
 DIRECTION_KEYS = ("mu", "eta", "chi", "phi", "nu", "delta", "pixel1", "pixel2")
@@ -117,7 +129,28 @@ _DIRECTION_ATTRS = {
 
 
 class HklConversionPVs(Device):
-    """The orientation, detector geometry and axis-direction PVs."""
+    """The orientation, detector geometry and axis-direction PVs.
+
+    Parameters
+    ----------
+    prefix : str
+        Prefix of the conversion PVs, ``"6idb1:"``.
+    spec_prefix : str
+        Prefix of the h, k, l PVs, ``"6idb:"`` -- a different IOC prefix.
+    """
+
+    def __init__(self, prefix="", *, spec_prefix="6idb:", **kwargs):
+        """Store ``spec_prefix`` before the components that use it are built."""
+        self.spec_prefix = spec_prefix
+        super().__init__(prefix, **kwargs)
+
+    # The diffractometer's present position (its readback, not the last
+    # commanded target).  Written by plans/hkl_pv_sync.py.
+    h = FormattedComponent(EpicsSignal, "{spec_prefix}spec:H", kind="omitted")
+    k = FormattedComponent(EpicsSignal, "{spec_prefix}spec:K", kind="omitted")
+    l = FormattedComponent(  # noqa: E741 - the Miller index, by its name
+        EpicsSignal, "{spec_prefix}spec:L", kind="omitted"
+    )
 
     # 9 elements, row-major, matching hklpy2's Matrix3x3.
     ub_matrix = Component(EpicsSignal, "spec:UB_matrix:Value", kind="normal")

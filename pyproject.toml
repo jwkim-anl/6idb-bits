@@ -69,6 +69,7 @@ id6b-gui = "id6_b.gui.app:main"
 # builds a console-less launcher whose stdout goes nowhere.
 [project.scripts]
 id6b-mcp = "id6_b.mcp_server.server:main"
+id6b-flyscan-repair = "id6_b.utils.flyscan_repair:main"
 
 [project.urls]
 Homepage = "https://BCDA-APS.github.io/BITS/"

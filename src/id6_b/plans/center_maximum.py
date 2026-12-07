@@ -122,6 +122,9 @@ def _scanned_field(run):
 def _get_positioner(run):
     """Infer the positioner from *run*'s hinted scan dimension."""
     field = _scanned_field(run)
+    # A fly scan's x is a soft signal holding each frame's exposure centre;
+    # the start document names the motor it stands for.
+    field = run.metadata["start"].get("fly_axis_fields", {}).get(field, field)
     positioner = _resolve_field(field)
     if positioner is None:
         raise ValueError(

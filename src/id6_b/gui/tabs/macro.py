@@ -55,12 +55,15 @@ from qtpy.QtWidgets import QVBoxLayout
 from qtpy.QtWidgets import QWidget
 
 from ..scancode import AXIS_ORDINALS
+from ..scancode import FLY_GRID_PLANS
 from ..scancode import MAX_TRAJECTORY_AXES
 from ..scancode import PLANS
 from ..scancode import active_axes
 from ..scancode import axis_limit
+from ..scancode import fly_axis_index
 from ..scancode import format_number
 from ..scancode import format_scan_call
+from ..scancode import is_fly
 from ..scancode import plan_shape
 from .base import BaseTab
 from .base import value_label
@@ -576,13 +579,23 @@ class ScanForm(_Form):
         self._shared.setMaximumWidth(VALUE_WIDTH)
         bottom.addWidget(self._shared_label, 0, 0)
         bottom.addWidget(self._shared, 0, 1)
-        bottom.addWidget(QLabel("Time per point"), 0, 2)
+        self._time_label = QLabel("Time per point")
+        bottom.addWidget(self._time_label, 0, 2)
         self._time = self._line("1.0", "seconds, or negative for monitor counts")
         self._time.setMaximumWidth(VALUE_WIDTH)
         bottom.addWidget(self._time, 0, 3)
         self._fixq = QCheckBox("Hold HKL fixed (fixq)")
         self._fixq.toggled.connect(lambda _c: self._changed())
         bottom.addWidget(self._fixq, 1, 0, 1, 4)
+        # Fly plans only; an empty exposure means "the whole period".
+        self._exposure_label = QLabel("Exposure")
+        self._exposure = self._line("", "blank = the whole period")
+        self._exposure.setMaximumWidth(VALUE_WIDTH)
+        bottom.addWidget(self._exposure_label, 2, 0)
+        bottom.addWidget(self._exposure, 2, 1)
+        self._snake = QCheckBox("Snake")
+        self._snake.toggled.connect(lambda _c: self._changed())
+        bottom.addWidget(self._snake, 2, 2, 1, 2)
         for column in (0, 2):
             bottom.setColumnStretch(column, 0)
         bottom.setColumnStretch(4, 1)
@@ -623,10 +636,29 @@ class ScanForm(_Form):
             # and every row before it is already switched on.
             enable.setVisible(index < limit and index <= active)
         shared = not takes_axes or not per_axis
-        self._shared_label.setText("Readings" if not takes_axes else "Points")
+        fly = is_fly(plan)
+        self._shared_label.setText(
+            "Frames" if fly else ("Readings" if not takes_axes else "Points")
+        )
         self._shared_label.setVisible(shared)
         self._shared.setVisible(shared)
-        self._fixq.setVisible(takes_axes)
+        self._fixq.setVisible(takes_axes and not fly)
+        # The fly plans take a period and no monitor counts, the Lambda as
+        # detector, one flown EPICS motor and (grids) one stepped axis.
+        self._time_label.setText("Period" if fly else "Time per point")
+        self._exposure_label.setVisible(fly)
+        self._exposure.setVisible(fly)
+        self._snake.setVisible(plan in FLY_GRID_PLANS)
+        for index, row in enumerate(self._rows):
+            if fly:
+                row.label.setText(
+                    "Fly axis" if index == fly_axis_index(plan) else "Step axis"
+                )
+            else:
+                row.label.setText(f"Axis {index + 1}")
+        if fly:
+            for enable in self._enables:
+                enable.setVisible(False)
         self._changed()
 
     def lines(self):
@@ -639,6 +671,8 @@ class ScanForm(_Form):
             self._shared.text().strip(),
             self._time.text().strip(),
             fixq=self._fixq.isChecked(),
+            snake=self._snake.isChecked(),
+            exposure=self._exposure.text().strip() or None,
         )
         if problem:
             return None, problem

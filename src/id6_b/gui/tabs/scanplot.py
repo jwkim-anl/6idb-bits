@@ -187,6 +187,7 @@ class ScanPlotTab(BaseTab):
         self._window = None
         self._monitor_group = None
         self._axis_fields = {}
+        self._fly_axis_fields = {}
         self._kernel_idle = False
         self._scan_running = False
         self._reset_state()
@@ -379,6 +380,8 @@ class ScanPlotTab(BaseTab):
         self._grid_field = None
         self._grid_data = None
         self._grid_cells = []
+        # Fly grids only: how many frames each row has received so far.
+        self._fly_counts = {}
         self._image = None
         self._colorbar = None
         # Peak statistics of the field named in the peak combo, or None.
@@ -446,6 +449,7 @@ class ScanPlotTab(BaseTab):
         self._reset_state()
         self._clear_selectors()
         self._start_time = doc.get("time")
+        self._fly_axis_fields = dict(doc.get("fly_axis_fields") or {})
 
         hints = doc.get("hints") or {}
         dimensions = hints.get("dimensions") or []
@@ -485,8 +489,16 @@ class ScanPlotTab(BaseTab):
 
         ``grid_scan``/``rel_grid_scan`` set ``hints["gridding"]`` and carry
         ``shape``/``extents``; ``dimensions`` is ordered outer(slow) first.
+        ``flygrid``/``flyrel_grid`` set ``hints["fly_gridding"]`` instead --
+        BEC's LiveGrid places points by event number and would index past the
+        end on a fly line's run-up frames.  A fly grid is placed differently
+        here too: see ``_grid_indices``.
         """
-        if hints.get("gridding") != "rectilinear" or len(dimensions) < 2:
+        rectilinear = "rectilinear" in (
+            hints.get("gridding"),
+            hints.get("fly_gridding"),
+        )
+        if not rectilinear or len(dimensions) < 2:
             return None
         shape = doc.get("shape")
         extents = doc.get("extents")
@@ -502,6 +514,8 @@ class ScanPlotTab(BaseTab):
             "fast": fast,
             "shape": (int(shape[0]), int(shape[1])),
             "extents": (list(extents[0]), list(extents[1])),
+            "fly": hints.get("fly_gridding") == "rectilinear",
+            "snake": bool(doc.get("snake", False)),
         }
 
     def _on_descriptor(self, doc):
@@ -688,6 +702,21 @@ class ScanPlotTab(BaseTab):
         Derived from the readback values and the run's declared extents rather
         than from the event order, so snaked scans and out-of-order points land
         correctly without having to model the trajectory.
+
+        Returns None for a reading that is not on the declared mesh at all,
+        which is what a run whose ``extents`` disagree with its readbacks looks
+        like from here.
+
+        **A fly grid takes its column from the frame's order within its row**,
+        not from the fly axis's readback.  There is no hardware trigger, so a
+        fly frame's readback is the motor position when the frame was
+        *counted*, and frames counted in the same 20 ms tick share one value:
+        rounding those to the nearest column put two frames in one cell and
+        left the next one empty, a mesh of black holes.  The step axis is
+        exact (it is stepped), so the row still comes from its readback; the
+        n-th frame of a row is column n, counted from the far end on a
+        snake's odd rows, which fly backwards.  The real per-frame positions
+        are in ``/entry/flyscan_data``; this is only the live picture.
         """
         rows, columns = self._grid["shape"]
         (slow0, slow1), (fast0, fast1) = self._grid["extents"]
@@ -700,9 +729,26 @@ class ScanPlotTab(BaseTab):
             if count <= 1 or high == low:
                 return 0
             position = (float(value) - low) / (high - low) * (count - 1)
-            return max(0, min(count - 1, int(round(position))))
+            index = int(round(position))
+            # Rounding already grants half a cell of slack at each edge, which
+            # is the ordinary motor error; past that the point is genuinely off
+            # this mesh.  Clamping it into the edge cell instead is what let a
+            # run with relative `extents` and absolute readbacks pile every
+            # point into one corner square without saying a word.
+            return index if 0 <= index <= count - 1 else None
 
-        return _index(slow, slow0, slow1, rows), _index(fast, fast0, fast1, columns)
+        row = _index(slow, slow0, slow1, rows)
+        if row is not None and self._grid.get("fly"):
+            count = self._fly_counts.get(row, 0)
+            if count >= columns:
+                return None  # more frames than the row has cells
+            self._fly_counts[row] = count + 1
+            backwards = self._grid["snake"] and row % 2 == 1
+            return row, columns - 1 - count if backwards else count
+        column = _index(fast, fast0, fast1, columns)
+        if row is None or column is None:
+            return None
+        return row, column
 
     def _accumulate_grid(self, cell):
         """Fill in the one cell this event landed in."""
@@ -815,10 +861,15 @@ class ScanPlotTab(BaseTab):
         normalised = f", normalised by {self._monitor}" if self._monitor else ""
         if self._grid:
             rows, columns = self._grid["shape"]
+            # A point that is not on the declared mesh is dropped rather than
+            # clamped, so say so -- an empty image with no explanation is the
+            # one outcome worse than a wrong one.
+            outside = sum(1 for cell in self._grid_cells if cell is None)
+            off_mesh = f" — {outside} off the declared mesh" if outside else ""
             self._status.setText(
                 f"{len(self._x_data)} of {rows * columns} points — "
                 f"{self._grid_field} vs {self._grid['fast']} / "
-                f"{self._grid['slow']}{normalised}"
+                f"{self._grid['slow']}{normalised}{off_mesh}"
             )
             return
         shown = sum(1 for s in self._series.values() if self._shown(s))
@@ -886,7 +937,10 @@ class ScanPlotTab(BaseTab):
         """
         if not self._x_field or self._use_elapsed_time:
             return None
-        return self._axis_fields.get(self._x_field)
+        # A fly scan's x is each frame's exposure centre, a soft signal; the
+        # start document names the motor to move.
+        field = self._fly_axis_fields.get(self._x_field, self._x_field)
+        return self._axis_fields.get(field)
 
     @staticmethod
     def _stat_position(stats, name):

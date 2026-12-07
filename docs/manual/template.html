@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6-ID-B Bluesky Manual</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root {
+  --bg: #ffffff; --panel: #f6f7f9; --text: #1d2026; --muted: #5b6270;
+  --border: #dde1e7; --accent: #1f5fbf; --code-bg: #f3f4f6;
+  --mark: #ffe58a; --mark-text: #1d2026;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171c; --panel: #1c1f26; --text: #e4e6eb; --muted: #9aa1ad;
+    --border: #2d323c; --accent: #7aa7ff; --code-bg: #1f232b;
+    --mark: #6b5a12; --mark-text: #fff4cc;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171c; --panel: #1c1f26; --text: #e4e6eb; --muted: #9aa1ad;
+  --border: #2d323c; --accent: #7aa7ff; --code-bg: #1f232b;
+  --mark: #6b5a12; --mark-text: #fff4cc;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 72px; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.6 "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+header {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 10; display: flex; gap: 12px;
+  align-items: center; padding: 10px 16px; background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+header .name { font-weight: 600; white-space: nowrap; }
+#search {
+  flex: 1; min-width: 0; max-width: 520px; padding: 7px 10px;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg); color: var(--text); font: inherit;
+}
+#count { color: var(--muted); font-size: 13px; white-space: nowrap; }
+#theme, #menu {
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+  border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit;
+}
+#menu { display: none; }
+.layout { display: flex; max-width: 1280px; margin: 0 auto; }
+nav {
+  position: sticky; top: 53px; align-self: flex-start; width: 270px;
+  flex: none; max-height: calc(100vh - 53px); overflow-y: auto;
+  padding: 16px 12px 40px 16px; border-right: 1px solid var(--border);
+  font-size: 14px;
+}
+nav a { display: block; color: var(--text); text-decoration: none;
+  padding: 3px 6px; border-radius: 4px; }
+nav a:hover { background: var(--panel); }
+nav a.l3 { padding-left: 20px; color: var(--muted); font-size: 13px; }
+nav a.hidden { display: none; }
+main { flex: 1; min-width: 0; padding: 8px 32px 80px; }
+h1, h2, h3 { text-wrap: balance; }
+h1 { font-size: 28px; margin: 20px 0 8px; }
+h2 { font-size: 22px; margin: 36px 0 10px; padding-bottom: 6px;
+  border-bottom: 1px solid var(--border); }
+h3 { font-size: 17px; margin: 24px 0 8px; }
+.anchor { margin-left: 8px; color: var(--muted); text-decoration: none;
+  opacity: 0; font-weight: 400; }
+h2:hover .anchor, h3:hover .anchor { opacity: 1; }
+a { color: var(--accent); }
+code { font: 13px/1.5 "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
+.code { position: relative; margin: 12px 0; }
+pre { margin: 0; padding: 12px 14px; overflow-x: auto; background: var(--code-bg);
+  border: 1px solid var(--border); border-radius: 6px; }
+pre code { padding: 0; background: none; }
+.copy { position: absolute; top: 6px; right: 6px; font-size: 12px;
+  padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel); color: var(--muted); cursor: pointer; opacity: 0; }
+.code:hover .copy, .copy:focus { opacity: 1; }
+.table { overflow-x: auto; margin: 12px 0; }
+table { border-collapse: collapse; font-size: 14px; }
+th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left;
+  vertical-align: top; }
+th { background: var(--panel); }
+hr { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
+mark { background: var(--mark); color: var(--mark-text); border-radius: 2px; }
+.block.hidden, section.hidden, .intro.hidden { display: none; }
+#empty { display: none; color: var(--muted); padding: 24px 0; }
+/* Pygments */
+.k, .kn, .kc, .ow { color: #8e44ad; }
+.s, .s1, .s2, .sa, .sd { color: #2e7d32; }
+.mi, .mf, .m { color: #b35c00; }
+.c, .c1, .cm { color: var(--muted); font-style: italic; }
+.nb, .bp { color: #1f6fb2; }
+.nf, .nc { color: #b0306a; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .k, :root:not([data-theme="light"]) .kn,
+  :root:not([data-theme="light"]) .kc, :root:not([data-theme="light"]) .ow { color: #c792ea; }
+  :root:not([data-theme="light"]) .s, :root:not([data-theme="light"]) .s1,
+  :root:not([data-theme="light"]) .s2 { color: #a5d6a7; }
+  :root:not([data-theme="light"]) .mi, :root:not([data-theme="light"]) .mf { color: #f7a35c; }
+  :root:not([data-theme="light"]) .nb, :root:not([data-theme="light"]) .bp { color: #82aaff; }
+  :root:not([data-theme="light"]) .nf { color: #f07178; }
+}
+:root[data-theme="dark"] .k, :root[data-theme="dark"] .kn,
+:root[data-theme="dark"] .kc, :root[data-theme="dark"] .ow { color: #c792ea; }
+:root[data-theme="dark"] .s, :root[data-theme="dark"] .s1,
+:root[data-theme="dark"] .s2 { color: #a5d6a7; }
+:root[data-theme="dark"] .mi, :root[data-theme="dark"] .mf { color: #f7a35c; }
+:root[data-theme="dark"] .nb, :root[data-theme="dark"] .bp { color: #82aaff; }
+:root[data-theme="dark"] .nf { color: #f07178; }
+@media (max-width: 860px) {
+  #menu { display: inline-block; }
+  nav { display: none; position: fixed; top: 53px; left: 0; bottom: 0;
+    z-index: 9; background: var(--bg); max-height: none; width: 85%; }
+  nav.open { display: block; }
+  main { padding: 8px 16px 80px; }
+  header .name { display: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <button id="menu" type="button" aria-label="Contents">&#9776;</button>
+  <span class="name">6-ID-B Bluesky Manual</span>
+  <input id="search" type="search" placeholder="Search commands, devices, tabs…  (press /)"
+         aria-label="Search the manual" autocomplete="off">
+  <span id="count"></span>
+  <button id="theme" type="button" aria-label="Toggle theme">&#9680;</button>
+</header>
+<div class="layout">
+<nav id="toc">__TOC__</nav>
+<main id="content">
+__BODY__
+<p id="empty">Nothing matches. Try a shorter word, e.g. a command name.</p>
+</main>
+</div>
+<script>
+(function () {
+  var input = document.getElementById("search");
+  var count = document.getElementById("count");
+  var empty = document.getElementById("empty");
+  var content = document.getElementById("content");
+  var blocks = Array.prototype.slice.call(content.querySelectorAll(".block, .intro"));
+  var sections = Array.prototype.slice.call(content.querySelectorAll("section"));
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll("#toc a"));
+
+  function clearMarks() {
+    content.querySelectorAll("mark").forEach(function (m) {
+      var parent = m.parentNode;
+      parent.replaceChild(document.createTextNode(m.textContent), m);
+      parent.normalize();
+    });
+  }
+
+  function markIn(node, query) {
+    var walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, null);
+    var hits = [], text, n = 0;
+    while ((text = walker.nextNode())) {
+      if (text.parentNode.closest(".copy, .anchor")) continue;
+      if (text.nodeValue.toLowerCase().indexOf(query) !== -1) hits.push(text);
+    }
+    hits.forEach(function (t) {
+      var value = t.nodeValue, lower = value.toLowerCase(), frag = document.createDocumentFragment();
+      var start = 0, at;
+      while ((at = lower.indexOf(query, start)) !== -1) {
+        frag.appendChild(document.createTextNode(value.slice(start, at)));
+        var mark = document.createElement("mark");
+        mark.textContent = value.slice(at, at + query.length);
+        frag.appendChild(mark);
+        n++;
+        start = at + query.length;
+      }
+      frag.appendChild(document.createTextNode(value.slice(start)));
+      t.parentNode.replaceChild(frag, t);
+    });
+    return n;
+  }
+
+  function run() {
+    var query = input.value.trim().toLowerCase();
+    clearMarks();
+    if (!query) {
+      blocks.concat(sections).forEach(function (b) { b.classList.remove("hidden"); });
+      navLinks.forEach(function (a) { a.classList.remove("hidden"); });
+      count.textContent = ""; empty.style.display = "none";
+      return;
+    }
+    var total = 0, shown = 0;
+    blocks.forEach(function (b) {
+      var match = b.textContent.toLowerCase().indexOf(query) !== -1;
+      b.classList.toggle("hidden", !match);
+      if (match) { shown++; total += markIn(b, query); }
+    });
+    sections.forEach(function (s) {
+      s.classList.toggle("hidden", !s.querySelector(".block:not(.hidden)"));
+    });
+    navLinks.forEach(function (a) {
+      var target = document.getElementById(a.getAttribute("href").slice(1));
+      var holder = target && target.closest(".block, section");
+      a.classList.toggle("hidden", !holder || holder.classList.contains("hidden"));
+    });
+    count.textContent = total + " match" + (total === 1 ? "" : "es") + " in " + shown + " part" + (shown === 1 ? "" : "s");
+    empty.style.display = shown ? "none" : "block";
+  }
+
+  var timer;
+  input.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(run, 150); });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { input.value = ""; run(); }
+    if (e.key === "Enter") {
+      var first = content.querySelector("mark");
+      if (first) first.scrollIntoView({ block: "center" });
+    }
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "/" && document.activeElement !== input) { e.preventDefault(); input.focus(); }
+  });
+
+  document.querySelectorAll(".copy").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var text = button.nextElementSibling.innerText;
+      var done = function () { button.textContent = "Copied"; setTimeout(function () { button.textContent = "Copy"; }, 1200); };
+      var pre = button.nextElementSibling;
+      var select = function () {  // where the clipboard is refused, select the code instead
+        var range = document.createRange(); range.selectNodeContents(pre);
+        var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+        button.textContent = "Press Ctrl-C";
+        setTimeout(function () { button.textContent = "Copy"; }, 2000);
+      };
+      try {
+        if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, select);
+        else select();
+      } catch (e) { select(); }
+    });
+  });
+
+  var nav = document.getElementById("toc");
+  document.getElementById("menu").addEventListener("click", function () { nav.classList.toggle("open"); });
+  navLinks.forEach(function (a) { a.addEventListener("click", function () { nav.classList.remove("open"); }); });
+
+  var root = document.documentElement;
+  try { var saved = localStorage.getItem("id6b-manual-theme"); if (saved) root.setAttribute("data-theme", saved); } catch (e) {}
+  document.getElementById("theme").addEventListener("click", function () {
+    var dark = root.getAttribute("data-theme") ? root.getAttribute("data-theme") === "dark"
+      : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var next = dark ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("id6b-manual-theme", next); } catch (e) {}
+  });
+})();
+</script>
+</body>
+</html>

@@ -954,35 +954,39 @@ class whClass:
 wh = whClass()
 
 
-def _ensure_idle():
-    if  RE.state != 'idle':
-        print('The RunEngine invoked by magics cannot be resumed.')
-        print('Aborting...')
-        RE.abort()
+def _session_re():
+    """The session RunEngine, the one ``RE(...)`` at the prompt uses.
+
+    Reached through the module rather than a from-import, which would freeze
+    it at None: startup.py fills it in after this module may be imported.
+    """
+    session = _re_module.RE
+    if session is None:
+        raise RuntimeError(
+            "No session RunEngine yet. Start the session with "
+            "`from id6_b.startup import *` first."
+        )
+    return session
+
 
 def ubr(h, k, l):
     """
-    Move the motors to a reciprocal space point.
+    Move the motors to a reciprocal space point, now.
+
+    Exactly ``RE(br(h, k, l))``: the move runs on the session RunEngine, so it
+    is logged like any other plan, the shutter hold applies, and Ctrl-C
+    pauses it for ``RE.resume()`` / ``RE.abort()``.
 
     Parameters
     ----------
     h, k, l : float
         H, K, and L values.
 
-    Returns
+    Example
     -------
+    ubr(2, 2, 0)
     """
-    _geom_ = get_diffractometer()
-    plan = mv(
-        _geom_.h, float(h), _geom_.k, float(k), _geom_.l, float(l)
-    )
-    RE.waiting_hook = pbar_manager
-    try:
-        RE(plan)
-    except RunEngineInterrupted:
-        ...
-    RE.waiting_hook = None
-    _ensure_idle()
+    _session_re()(br(h, k, l))
     return None
 
 
@@ -1004,76 +1008,61 @@ def br(h, k, l):
     RE(br(2, 2, 0))
     """
     _geom_ = get_diffractometer()
-    yield from bps.mv(
-        _geom_.h, float(h), _geom_.k, float(k), _geom_.l, float(l)
-    )
+    yield from mv(_geom_.h, float(h), _geom_.k, float(k), _geom_.l, float(l))
 
-def uan(*args):
+
+def uan(delta, eta):
     """
-    Moves the delta and eta motors.
+    Move the detector and sample angles, now.
 
-    WARNING: This function will only work with six circles. This will be fixed
-    in future releases.
+    Exactly ``RE(an(delta, eta))``, on the session RunEngine.  On a
+    six-circle that is delta and eta; on a four-circle, tth and th.
 
     Parameters
     ----------
-    delta, eta: float, optional??
-        Delta and eta motor angles to be moved to.
+    delta, eta : float
+        Angles in degrees.
 
-    Returns
+    Example
     -------
+    uan(30, 15)
     """
-    _geom_ = get_diffractometer()
-    if len(args) != 2:
-        delta, eta = args
-        raise ValueError("Usage: uan(delta/tth,eta/th)")
-    else:
-        delta, eta = args
-        if len(_geom_.real_position) == 6:
-            print("Moving to (delta,eta)=({},{})".format(delta, eta))
-            plan = mv(_geom_.delta, delta, _geom_.eta, eta)
-        elif len(_geom_.real_position) == 4:
-            print("Moving to (tth,th)=({},{})".format(delta, eta))
-            plan = mv(_geom_.tth, delta, _geom_.th, eta)
-    RE.waiting_hook = pbar_manager
-    try:
-        RE(plan)
-    except RunEngineInterrupted:
-        ...
-    RE.waiting_hook = None
-    _ensure_idle()
+    _session_re()(an(delta, eta))
     return None
 
 
-
-def an(delta=None, eta=None):
+def an(delta, eta):
     """
-    Moves the delta and theta motors.
+    Move the detector and sample angles.
 
-    WARNING: This function will only work with six circles. This will be fixed
-    in future releases.
+    On a six-circle that is delta and eta; on a four-circle, tth and th.
 
     Parameters
     ----------
-    delta, th: float, optional??
-        Delta and th motor angles to be moved to.
+    delta, eta : float
+        Angles in degrees.
 
     Returns
     -------
     Generator for the bluesky Run Engine.
+
+    Example
+    -------
+    RE(an(30, 15))
     """
     _geom_ = get_diffractometer()
-    if len(args) != 2:
-        delta, eta = args
-        raise ValueError("Usage: uan(delta/tth,eta/th)")
+    if len(_geom_.real_position) == 6:
+        print("Moving to (delta,eta)=({},{})".format(delta, eta))
+        yield from mv(_geom_.delta, float(delta), _geom_.eta, float(eta))
+    elif len(_geom_.real_position) == 4:
+        print("Moving to (tth,th)=({},{})".format(delta, eta))
+        yield from mv(_geom_.tth, float(delta), _geom_.th, float(eta))
     else:
-        delta, eta = args
-        if len(_geom_.real_position) == 6:
-            print("Moving to (delta,eta)=({},{})".format(delta, eta))
-            yield from bps.mv(_geom_.delta, delta, _geom_.eta, eta)
-        elif len(_geom_.real_position) == 4:
-            print("Moving to (tth,th)=({},{})".format(delta, eta))
-            yield from bps.mv(_geom_.tth, delta, _geom_.th, eta)
+        raise ValueError(
+            "an() knows six- and four-circle geometries, not %s."
+            % type(_geom_).__name__
+        )
+
 
 def setlat(*args):
     """

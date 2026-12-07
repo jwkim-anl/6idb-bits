@@ -92,7 +92,17 @@ HISTORY_LIMIT = 20
 
 #: Plans a client may ask to run.  The names are looked up in the session
 #: namespace at execution time, so this is an allow-list, not an import.
-ALLOWED_PLANS = ("count", "ascan", "lup", "grid_scan", "rel_grid_scan")
+ALLOWED_PLANS = (
+    "count",
+    "ascan",
+    "lup",
+    "grid_scan",
+    "rel_grid_scan",
+    "flyscan",
+    "flylup",
+    "flygrid",
+    "flyrel_grid",
+)
 
 #: Ops that read and never park anything.  Sent as empty code by the client, so
 #: a model polling them leaves nothing in the console or the transcript.
@@ -218,6 +228,26 @@ def _gui_mcp_root(name):
     return None
 
 
+#: Writable signals that are deliberately *not* reachable through
+#: ``set_signals``, whatever their write access says.
+#:
+#: The two ``station_shutters`` buttons are the momentary contacts that work
+#: the B-station shutter.  They are on the device so
+#: ``plans/shutter_plans`` can drive them, and those plans are the only sane
+#: way to: they release the button from a ``finalize`` so an interrupt cannot
+#: leave it held down, and the open one waits for the hutch search.  A bare
+#: ``set_signals({"station_shutters.open_button": 1})`` has neither property,
+#: and the approval banner would read "set a signal to 1" rather than "open
+#: the beam shutter" -- which is not the sentence an operator needs to see
+#: before approving it.  Add ``open_b_shutter``/``close_b_shutter`` ops if a
+#: client should be able to ask for these; do not reach them through the
+#: generic setter.
+_GUI_MCP_SETTABLE_DENY = {
+    "station_shutters.open_button",
+    "station_shutters.close_button",
+}
+
+
 def _gui_mcp_settable_paths(root):
     """The dotted paths of *root*'s writable signals: the set-value allow-list.
 
@@ -232,6 +262,7 @@ def _gui_mcp_settable_paths(root):
       ``sl1.top.velocity`` and ``sl1.top.user_offset`` off the list: if it is
       an axis, move it with ``move_axes``; redefining its motor record is not
       something to reach through here.
+    * **Nor anything in** :data:`_GUI_MCP_SETTABLE_DENY`.
 
     What is left is the things that are *set* rather than moved -- a filter
     transmission, a source-meter voltage, a temperature setpoint, an enum that
@@ -256,6 +287,8 @@ def _gui_mcp_settable_paths(root):
         except Exception:
             continue        # a disconnected signal can raise on write_access
         if _path in axes or _path.startswith(under):
+            continue
+        if _path in _GUI_MCP_SETTABLE_DENY:
             continue
         out.append(_path)
     return sorted(set(out))
@@ -423,6 +456,10 @@ def _gui_mcp_check(kind, targets, allow_large_move=False):
     One dispatcher, used at request time *and* at approval time, so the two
     checks cannot come to disagree about what is allowed.
     """
+    if kind == "call":
+        # Nothing numeric to guard: the command is a named function, and the
+        # approval banner is the whole protection.
+        return []
     if kind == "signals":
         return _gui_mcp_check_settables(targets, allow_large_move)
     return _gui_mcp_check_targets(targets, allow_large_move)
@@ -564,6 +601,215 @@ def _gui_mcp_request_axes(device, targets, allow_large_move=False):
     )
 
 
+def _gui_mcp_mirror_settings():
+    """The double-mirror settings singleton, or None."""
+    try:
+        from id6_b.plans.mirrors import double_mirror
+
+        return double_mirror
+    except Exception:
+        return None
+
+
+def _gui_mcp_request_mirror_strip(device, mirror, strip, allow_large_move=False):
+    """Ask to move one mirror's x_avg to a named strip.
+
+    Resolved to an **absolute axis move here**, at request time, so it goes
+    through exactly the guard, the banner and the executor that
+    ``request_axes`` does -- and so the operator approves a number rather
+    than a name whose meaning could change between the request and the
+    click.
+    """
+    settings = _gui_mcp_mirror_settings()
+    if settings is None:
+        return {"error": "The mirrors module is not available in this session."}
+    if mirror not in ("mirror1", "mirror2"):
+        return {"error": "mirror must be 'mirror1' or 'mirror2', got %r." % (mirror,)}
+    position = settings.strip_position(mirror, strip)
+    if position is None:
+        return {
+            "error": "No strip %r on %s. Use one of: %s."
+            % (strip, mirror, ", ".join(settings.strip_names(mirror)) or "(none)")
+        }
+    path = "%s.x_avg" % mirror
+    moves = [[path, float(position)]]
+    summary = "%s to the %s strip (x_avg %g)" % (mirror, strip, position)
+    command = "RE(mirror_strip(%r, %r))" % (mirror, strip)
+    return _gui_mcp_park(
+        "axes", device, summary, command, moves,
+        ["%s is currently on: %s" % (mirror, settings.current_strip(mirror) or
+                                     "no strip")],
+        allow_large_move,
+    )
+
+
+def _gui_mcp_request_mirror_y(device, angle=None, y_avg=None, track=None,
+                              allow_large_move=False):
+    """Ask to move mirror1's pitch and height, with mirror2 following.
+
+    The tracked targets are worked out **now**, so the banner shows the four
+    numbers the move will actually go to rather than a formula the operator
+    would have to evaluate.
+    """
+    settings = _gui_mcp_mirror_settings()
+    if settings is None:
+        return {"error": "The mirrors module is not available in this session."}
+    if angle is None and y_avg is None:
+        return {"error": "Give angle (mrad), y_avg (mm), or both."}
+
+    follow = settings.tracking if track is None else bool(track)
+    moves = []
+    if angle is not None:
+        moves.append(["mirror1.y_angle", float(angle)])
+    if y_avg is not None:
+        moves.append(["mirror1.y_avg", float(y_avg)])
+
+    details = []
+    if follow:
+        target_angle, target_height = settings.tracked(angle, y_avg)
+        if target_angle is None:
+            return {
+                "error": (
+                    "Cannot work out mirror2's targets: mirror1's present "
+                    "position could not be read. Give both angle and y_avg, "
+                    "or pass track=false."
+                )
+            }
+        moves.append(["mirror2.y_angle", float(target_angle)])
+        moves.append(["mirror2.y_avg", float(target_height)])
+        details.append(
+            "mirror2 tracking: y_angle %g mrad, y_avg %g mm "
+            "(2*theta*%g/1000 + offset %g)"
+            % (target_angle, target_height, settings.distance, settings.offset)
+        )
+    else:
+        details.append("mirror2 is not tracking this move.")
+
+    summary = ", ".join("%s to %g" % (_p, _v) for _p, _v in moves)
+    command = "RE(mirror_y(%s))" % ", ".join(
+        [t for t in (
+            None if angle is None else "angle=%g" % float(angle),
+            None if y_avg is None else "y_avg=%g" % float(y_avg),
+            "track=%s" % follow,
+        ) if t]
+    )
+    return _gui_mcp_park(
+        "axes", device, summary, command, moves, details, allow_large_move
+    )
+
+
+def _gui_mcp_request_mirror2_y(device, angle=None, y_avg=None,
+                               allow_large_move=False):
+    """Ask to move mirror2's pitch and height on their own."""
+    if angle is None and y_avg is None:
+        return {"error": "Give angle (mrad), y_avg (mm), or both."}
+    settings = _gui_mcp_mirror_settings()
+    details = []
+    if settings is not None and settings.tracking:
+        # Not refused: the operator may be aligning mirror2 deliberately.
+        # But the banner says so, because the next mirror1 move will undo it.
+        details.append(
+            "Tracking is ON, so the next mirror1 move will overwrite this."
+        )
+    moves = []
+    if angle is not None:
+        moves.append(["mirror2.y_angle", float(angle)])
+    if y_avg is not None:
+        moves.append(["mirror2.y_avg", float(y_avg)])
+    summary = ", ".join("%s to %g" % (_p, _v) for _p, _v in moves)
+    command = "RE(mirror2_y(%s))" % ", ".join(
+        [t for t in (
+            None if angle is None else "angle=%g" % float(angle),
+            None if y_avg is None else "y_avg=%g" % float(y_avg),
+        ) if t]
+    )
+    return _gui_mcp_park(
+        "axes", device, summary, command, moves, details, allow_large_move
+    )
+
+
+def _gui_mcp_request_bender(device, step=None, position=None,
+                            allow_large_move=False):
+    """Ask to tweak mirror1's bender by *step*, or send it to *position*.
+
+    A step is resolved against the readback **now**, so what is parked is an
+    absolute target and the soft-limit guard applies to where it will end up
+    rather than to the size of the nudge.
+    """
+    if (step is None) == (position is None):
+        return {"error": "Give either step (relative) or position (absolute)."}
+    axis = _gui_mcp_resolve("mirr1.bender")
+    if axis is None:
+        return {"error": "No mirr1.bender in this session."}
+
+    details = []
+    if position is not None:
+        target = float(position)
+    else:
+        where = _gui_mcp_where(axis)
+        if where is None:
+            return {
+                "error": (
+                    "Cannot read mirr1.bender, so a relative step cannot be "
+                    "resolved to a target. Give position= instead."
+                )
+            }
+        target = float(where) + float(step)
+        details.append("%g %+g = %g" % (where, float(step), target))
+
+    summary = "mirr1.bender to %g" % target
+    command = "RE(bps.mv(mirr1.bender, %r))" % target
+    return _gui_mcp_park(
+        "axes", device, summary, command, [["mirr1.bender", target]],
+        details, allow_large_move,
+    )
+
+
+def _gui_mcp_request_shutter(device, action):
+    """Ask to open or close the B-station shutter.
+
+    Parked like a move, because it is at least as consequential as one.  It
+    is **not** an ``RE()`` call, though: ``open_b_shutter`` and
+    ``close_b_shutter`` are functions that lift the shutter hold around their
+    own RunEngine call, so this parks kind ``"call"`` and the executor calls
+    them bare -- see ``plans/shutter_plans.py``.
+    """
+    action = str(action).strip().lower()
+    if action not in ("open", "close"):
+        return {"error": "action must be 'open' or 'close', got %r." % (action,)}
+
+    details = []
+    try:
+        from apsbits.core.instrument_init import oregistry
+
+        shutters = oregistry.find("station_shutters", allow_none=True)
+        if shutters is not None:
+            closed = shutters.is_closed("B")
+            searched = shutters.is_searched("B")
+            details.append(
+                "B is %s; hutch %s"
+                % (
+                    {True: "closed", False: "open"}.get(closed, "in an unknown state"),
+                    {True: "searched", False: "NOT searched"}.get(
+                        searched, "search unknown"
+                    ),
+                )
+            )
+            if action == "open" and searched is not True:
+                details.append(
+                    "Opening will WAIT for the hutch search, holding the "
+                    "console until it completes or is interrupted."
+                )
+    except Exception:
+        pass
+
+    command = "%s_b_shutter()" % action
+    return _gui_mcp_park(
+        "call", device, "%s the B station shutter" % action, command, [],
+        details, False, plan=command,
+    )
+
+
 def _gui_mcp_request_signals(device, targets, allow_large_move=False):
     """Ask to set one or more writable signals.
 
@@ -600,7 +846,8 @@ def _gui_mcp_request_signals(device, targets, allow_large_move=False):
 
 
 def _gui_mcp_request_scan(device, plan, axes, points, time, detectors=None,
-                          fixq=False, allow_large_move=False):
+                          fixq=False, allow_large_move=False, snake=False,
+                          exposure=None):
     """Ask to run a scan.
 
     The call is built by ``id6_b.gui.scancode.format_scan_call`` -- the same
@@ -610,10 +857,36 @@ def _gui_mcp_request_scan(device, plan, axes, points, time, detectors=None,
 
     Both ends of every axis are checked against the soft limits, since a scan
     that starts inside them and ends outside is a scan that stops half way.
+
+    A fly plan is checked on the positions it really travels to: the fly
+    motor's run-up and run-out, which lie *beyond* start and stop, from
+    ``_gui_fly_preview`` (``gui/fly_bridge.py``) -- the Scan tab's preview,
+    so the two cannot disagree.  It also refuses there what the plan would
+    refuse: a speed outside ``.VBAS``/``.VELO``, a fly axis that is not an
+    EPICS motor.
     """
     from id6_b.gui.scancode import format_number
     from id6_b.gui.scancode import format_scan_call
+    from id6_b.gui.scancode import is_fly
     from id6_b.gui.scancode import plan_shape
+
+    fly = is_fly(plan)
+    if fly:
+        if detectors:
+            return {"error": "%s uses the Lambda 250K; give no detectors." % plan}
+        if fixq:
+            return {"error": "%s cannot hold hkl fixed (fixq)." % plan}
+        try:
+            if float(time) <= 0:
+                return {"error": "Give the frame period in seconds, e.g. 0.1."}
+            if exposure is not None and not 0 < float(exposure) <= float(time):
+                return {
+                    "error": "The exposure must be positive and at most the period."
+                }
+        except Exception:
+            return {"error": "Give the period (and exposure) in seconds."}
+    elif snake or exposure is not None:
+        return {"error": "snake and exposure apply to the fly plans only."}
 
     if plan not in _GUI_MCP_PLANS:
         return {
@@ -664,7 +937,9 @@ def _gui_mcp_request_scan(device, plan, axes, points, time, detectors=None,
                 str(int(per_points)) if per_points else "",
             )
         )
-        if plan.startswith("rel_") or plan == "lup":
+        if fly:
+            pass  # the fly preview below supplies the real positions
+        elif plan.startswith("rel_") or plan == "lup":
             # Relative plans move about wherever the axis is now.
             here = _gui_mcp_where(_gui_mcp_resolve(name)) or 0.0
             moves += [[name, here + start], [name, here + stop]]
@@ -692,9 +967,33 @@ def _gui_mcp_request_scan(device, plan, axes, points, time, detectors=None,
         format_number(time),
         fixq=fixq,
         detectors=detector_names or None,
+        snake=bool(snake),
+        exposure=None if exposure is None else format_number(float(exposure)),
     )
     if problem:
         return {"error": problem}
+    if fly:
+        preview = _gui_fly_preview(
+            plan, [list(r) for r in rows], points, float(time), bool(snake),
+            exposure,
+        )
+        if preview.get("problem"):
+            limits = preview.get("limits") or {}
+            hint = ""
+            if limits.get("period_min") is not None:
+                top = limits.get("period_max")
+                hint = (
+                    " Allowed %s for %s frames: %.4g%s s; at this one, %s%s frames."
+                ) % (
+                    "exposure" if exposure is not None else "period",
+                    preview.get("frames"),
+                    limits["period_min"],
+                    "-%.4g" % top if top else "+",
+                    limits["frames_min"],
+                    "-%s" % limits["frames_max"] if limits.get("frames_max") else "+",
+                )
+            return {"error": preview["problem"] + hint}
+        moves = preview["moves"]
 
     args = []
     for name, start, stop, per_points in rows:
@@ -719,7 +1018,12 @@ def _gui_mcp_request_scan(device, plan, axes, points, time, detectors=None,
         allow_large_move,
         plan=plan,
         args=args,
-        kwargs={"fixq": bool(fixq), "detectors": detector_names},
+        kwargs={
+            "fixq": bool(fixq),
+            "detectors": detector_names,
+            "snake": bool(snake),
+            "exposure": None if exposure is None else float(exposure),
+        },
     )
 
 
@@ -808,7 +1112,16 @@ def _gui_mcp_execute(token):
     )
 
     try:
-        if request["kind"] == "scan":
+        if request["kind"] == "call":
+            # A bare function, not a plan: the shutter commands manage the
+            # shutter hold around their own RE() call.
+            function = globals().get(request["plan"].split("(")[0])
+            if function is None:
+                raise NameError(
+                    "%s is not defined in this session" % request["plan"]
+                )
+            result = function()
+        elif request["kind"] == "scan":
             plan = globals().get(request["plan"])
             if plan is None:
                 raise NameError("%s is not defined in this session" % request["plan"])
@@ -827,6 +1140,10 @@ def _gui_mcp_execute(token):
                 kwargs["detectors"] = [
                     oregistry.find(_n) for _n in request["kwargs"]["detectors"]
                 ]
+            if request["kwargs"].get("snake"):
+                kwargs["snake"] = True
+            if request["kwargs"].get("exposure") is not None:
+                kwargs["exposure"] = float(request["kwargs"]["exposure"])
             result = RE(plan(*args, **kwargs))
         else:
             pairs = []

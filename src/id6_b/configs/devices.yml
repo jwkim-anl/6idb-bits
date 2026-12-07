@@ -332,17 +332,19 @@ apstools.devices.mb_creator:
     x: "m30"    # Diff_Tab_X
     y1: "m25"   # Diff_Tab_Y1
     y2: "m26"   # Diff_Tab_Y2
-# Polarization analyzer.  Axis names follow the IOC .DESC fields, which
-# disagree with the old bluesky/instrument/devices/pol_analyzer.py mapping
-# (it called m22 "tth" and m23 "chi").  Confirm against the hardware before
-# relying on these names.
+
+# Polarization analyzer: thp (m22, stage rotation -- sigma/pi channel), tha
+# (m21, crystal theta), ttha (m23, two-theta), plus a pseudo "energy" over
+# tha/ttha from the Bragg condition.  "track_energy" lets the beamline
+# `energy` move it along when analy.tracking is on (off at every start).
+# Set d_spacing (angstroms) here to have it at session start, or at the
+# prompt with analyzer_setup(d_spacing=..., crystal=...).
+id6_b.devices.pol_analyzer.PolarizationAnalyzer:
 - name: analy
   prefix: "6idb1:"
-  labels: ["motor_device", "baseline"]
-  motors:
-    tha: "m21"    # .DESC "tha"
-    thp: "m22"    # .DESC "thp"
-    ttha: "m23"   # .DESC "ttha"
+  labels: ["motor_device", "track_energy", "baseline"]
+  # d_spacing: 1.9202     # e.g. Cu (220)
+  # crystal: "Cu 220"
 
 
 id6_b.devices.scaler.LocalScalerCH:
@@ -381,12 +383,29 @@ id6_b.devices.pva_streaming.PvaStreamControl:
 id6_b.devices.hkl_pvs.HklConversionPVs:
 - name: hkl_pvs
   prefix: "6idb1:"
+  # psic's present h, k, l are published to 6idb:spec:H/K/L -- a different
+  # prefix from the rest of this device.
+  spec_prefix: "6idb:"
   labels: ["hkl_pvs", "baseline"]
 
 id6_b.devices.keithley.Keithley2400:
 - name: keithley2400
   prefix: "6idb1:K24K:"
   labels: ["keithley"]
+
+# Razorbill RP100 strain cell power supply.  Ported from
+# bluesky/xraytube/devices/rp100powersupply.py.
+id6_b.devices.rp100.RP100Device:
+- name: rp100
+  prefix: "iocRazorbill:D1:"
+  labels: ["rp100", "baseline"]
+
+# Andeen-Hagerling AH2700A capacitance bridge -- accurate capacitance/loss
+# readback.
+id6_b.devices.ah2700a.AH2700ADevice:
+- name: ah2700a
+  prefix: "6idb1:AH2700A:1:"
+  labels: ["ah2700a", "baseline"]
 
 apsbits.utils.sim_creator.predefined_device:
 - { creator: ophyd.sim.motor, name: sim_motor }
@@ -396,12 +415,10 @@ apstools.devices.SimulatedApsPssShutterWithStatus:
 - name: shutter
   labels: [ "shutters", "baseline" ]
 
-# PsicDiffractometer rather than hklpy2.creator so the live plot keeps its x
-# axis when a scan moves any part of psic (see devices/diffractometer.py).
 id6_b.devices.diffractometer.PsicDiffractometer:
 - name: psic
   prefix: "6idb1:"
-  labels: [ "diffractometer", "hklpy2" ]
+  labels: [ "diffractometer", "hklpy2", "baseline" ]
 
 # hklpy2.creator plus _TargetsFollowMotorsMixin (devices/diffractometer.py), so
 # a scan of psic_sim.h holds k and l where the motors are, as psic does.
@@ -412,10 +429,12 @@ id6_b.devices.diffractometer.sim_creator:
   reals: [ "mu", "eta", "chi", "phi", "nu", "delta" ]  # simulator
 
 hklpy2.creator:
-# The old hklpy2.creator form of psic, kept for reference.
 - name: psic_original
   geometry: E6C
-  labels: [ "diffractometer", "hklpy2" ]
+  # "baseline": psic.read() is h, k, l (+ setpoints), the six angles and the
+  # wavelength/energy, recorded at the start and end of every run.  Only
+  # added if all its PVs connect at startup (utils/device_loader.py).
+  labels: [ "diffractometer", "hklpy2", "baseline" ]
   prefix: "6idb1:"
   beam_kwargs:
     class: hklpy2.incident.EpicsMonochromatorRO
@@ -472,14 +491,37 @@ apstools.devices.LakeShore340Device:
   prefix: "6idb1:LS340:TC1:"
   labels: ["temperature", "baseline"]
 
-# B station shutters
-#apstools.devices.ApsPssShutterWithStatus:
-#- name: bshutter
-#  prefix: ""
-#  state_pv: "PB:06ID:STA_B_SBS_CLSD_PL.VAL"
-#  open_pv: "6ida1:AcO6"
-#  close_pv: "6ida1:AcO5"
-#  labels: ["shutter", "baseline"]
+# Beam-conditioning flags -- the things that are switched rather than
+# scanned.  6idb1:userCalc1 is the beamline's "Feedback Calc": its A field is
+# the beam-position feedback flag (1 on, 0 off) and its output says whether
+# feedback is actually running, which also depends on that record's B, C and
+# D.  Add future controls (double-bounce mirror, ...) to BeamControl.
+id6_b.devices.beam_control.BeamControl:
+- name: beam_control
+  prefix: "6idb1:"
+  labels: ["beam", "baseline"]
+
+# A- and B-station shutter state (read-only).  [0] OFF = open,
+# [1] ON = closed, which is the polarity the suspenders in
+# id6_b/suspenders/shutter_suspenders.py rely on.  These two PV names are
+# declared here and nowhere else; the old commented-out ApsPssShutterWithStatus
+# "bshutter" entry that also carried STA_B_SBS_CLSD_PL is gone, so there is one
+# owner.  Open/close control is not wired up -- nothing in this package
+# operates a station shutter.
+id6_b.devices.shutters.StationShutters:
+- name: station_shutters
+  prefix: "PB:06ID:"
+  # The hutch-search lights are on a different PSS prefix from the closed
+  # lights, so the device takes both.  PA:06ID:STA_{A,B}_SEARCHED_PL.VAL --
+  # [1] ON = searched, the opposite sense to the closed lights above.
+  searched_prefix: "PA:06ID:"
+  # The two momentary buttons that work the B-station shutter, on the
+  # A-station IOC.  1 presses, 0 releases.  Their enum labels describe the
+  # relay contact and are the opposite word to the button's function in both
+  # cases -- never read the shutter state from them.
+  open_button_pv: "6ida1:AcO6"
+  close_button_pv: "6ida1:AcO5"
+  labels: ["shutters", "baseline"]
 
 
 # --- Ported from bluesky/instrument/devices but IOC not reachable ------
@@ -501,10 +543,6 @@ apstools.devices.LakeShore340Device:
 #     m2y1: "m6"
 #     m2x2: "m7"
 #     m2y2: "m8"
-#
-# Razorbill RP100 strain cell power supply -- neither "iocRazorbill:D1:" nor
-# "6idRazorbill:D1:" resolves.  Needs a device module ported from
-# bluesky/instrument/devices/rp100powersupply.py.
 #
 # Pilatus 100k -- neither "dp_pilatusASD:" nor "s6_pilatus:" resolves.  Needs
 # a device module ported from bluesky/instrument/devices/pilatus_100k.py.
@@ -550,6 +588,13 @@ id6_b.devices.lambda_detector.Lambda250kDetector:
   prefix: "s6lambda1:"
   labels: ["detector", "detectors"]
 #   labels: ["area_detector", "detectors"]
+
+# The Lambda's ROI boxes (position and size) recorded at the start and end of
+# every run.  Separate from lambda250k, which cannot be in the baseline.
+id6_b.devices.lambda_detector.LambdaROIPositions:
+- name: lambda250k_rois
+  prefix: "s6lambda1:"
+  labels: ["baseline"]
 
 # apstools.devices.ad_creator:
 #   - name: adsimdet

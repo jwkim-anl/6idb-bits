@@ -35,6 +35,7 @@ from .docstream import DocumentStream
 from .kernel import KernelSession
 from .kernel import StatusPoller
 from .tabs.agent import AgentTab
+from .tabs.beam import BeamControlTab
 from .tabs.detectors import DetectorsTab
 from .tabs.devices import DevicesTab
 from .tabs.hkl import HklTab
@@ -58,6 +59,7 @@ TABS = [
     ScanPlotTab,
     HklTab,
     DetectorsTab,
+    BeamControlTab,
     DevicesTab,
 ]
 

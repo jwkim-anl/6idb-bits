@@ -62,17 +62,27 @@ queue-monitor &                           # GUI client
 ### Startup flow (`src/id6_b/startup.py`)
 
 1. Load `configs/iconfig.yml` and configure logging
-2. Initialize Bluesky core: BEC/peaks → databroker catalog → RunEngine + supplemental data
+2. Initialize Bluesky core: BEC/peaks → databroker catalog → RunEngine + supplemental data.
+   Then seed `RUN_ENGINE: INITIAL_METADATA:` with `RE.md.setdefault()` — the
+   half of the metadata that must **survive** a restart. `init_RE()` loads the
+   stored `RE.md` and *then* applies `DEFAULT_METADATA` over the top
+   (`apsbits/core/run_engine_init.py:111-112`), so a key listed there can never
+   persist; `proposal_id` therefore lives in `INITIAL_METADATA` instead, where
+   `setdefault` fills it in only on a working directory with no
+   `.re_md_dict.yml` yet. `login_id` is deliberately not seeded —
+   `re_metadata()` recomputes it from the login at every start, by design.
 3. Populate `id6_b.utils.run_engine` module with the live `RE` and `bec` references
 4. Conditionally subscribe callbacks (NeXus writer, SPEC writer) based on `iconfig.yml` flags
 5. `RE(make_devices(file="devices.yml"))` — creates all devices via Guarneri YAML
 6. `RE(make_devices(file="devices_aps_only.yml"))` — only when on APS subnet
-7. Call `default_settings()` on every `oregistry` device that defines one — `make_devices()` does **not** do this. Required for `LocalScalerCH`: without it the unnamed scaler channels keep `Kind.hinted|normal` and their empty EPICS names break the event descriptor. Failures are logged per-device rather than aborting startup. Runs before the baseline stream is built so baseline devices are configured before their first read.
-8. `setup_baseline_stream(sd, oregistry)` — adds devices labeled `"baseline"` to the supplemental data stream
+7. `connect_devices()` (`utils/device_loader.py`, adapted from POLAR's `id4_common/utils/device_loader.py`) — one pass over `oregistry.root_devices` that, per device, calls `wait_for_connection()`, then `default_settings()`, then appends it to `sd.baseline` if it is labelled `"baseline"` (and `BASELINE_LABEL: ENABLE`). It **replaces** apsbits' `setup_baseline_stream(sd, oregistry, connect=False)`, which added every labelled device whether or not its IOC answered — and the baseline is read as each run opens, so one dead IOC failed every scan. Also not `connect=True`: that `oregistry.pop()`s a failed device, and `hkl_utils_pete` and the shutter hold resolve devices out of `oregistry` at import time, so a dead IOC would abort session start. A device that does not connect is logged, kept **out of the baseline but in `oregistry`** and the namespace, and rejoins with `connect_device(name)`; `remove_device(name)` takes one out (`unregister=True` also pops it from `oregistry`, POLAR's behaviour, off by default for the same reason). `make_devices()` does **not** call `default_settings()`, and it is required for `LocalScalerCH`: without it the unnamed scaler channels keep `Kind.hinted|normal` and their empty EPICS names break the event descriptor — so it now runs only on connected devices, before the baseline append. The timeout (`CONNECT_TIMEOUT`, 10 s) is **one budget for the whole pass**, not per device, with `MIN_TIMEOUT` (0.5 s) each once it is spent: CA has been connecting since `make_devices()`, so live devices are ready at once and N dead IOCs cost ~10 s rather than N×10. `sd` is published as `_re_module.sd` for this.
+8. *(merged into step 7)*
 9. Import `counters` singleton, `local_scans` plans, the `center_maximum` plans (`cen`, `com`, `maxi`, `mini` and the `*2` aliases), `attenuation_setup`/`auto_atten`, `pva_streaming_setup`/`pva_stream` and `hkl_pv_setup`/`hkl_pv` into the session namespace
 10. `from id6_b.utils.hkl_utils_pete import *` — the spec-like console API (`wh`, `ca`, `br`, `ubr`, `setmode`, `setaz`, `setor0/1`, `compute_UB`, the configuration-file readers/writers). It **must** come after step 5: the module resolves `psic`/`psic_sim`/`psic_q`/`psic_psi` out of `oregistry` at import time, so an earlier import raises `ComponentNotFound` — and removing any one of those four from `devices.yml` now aborts the session start rather than just losing that device. Two more import-time side effects: it builds a **second** `RunEngine` on its own event loop, and it calls `set_diffractometer(psic)`, so hklpy2's global current diffractometer is the *real* machine from the moment the session opens — that is what `compute_UB()`, `ca()`, `br()` and `read_diffractometer_config_scan()` act on unless told otherwise. The star import is safe only because `RE` is **not** in that module's `__all__`; adding it there would shadow the session RunEngine.
 11. `ConfigurationRunWrapper(oregistry["psic"])` appended to `RE.preprocessors` — saves the diffractometer orientation into every run's start document under the `diffractometers` key, which is the write side of `read_diffractometer_config_scan()`. The list is `["psic"]` only, so `psic_sim` runs carry no configuration and reading one back raises "does not have any hklpy2 configuration saved"; add `"psic_sim"` to make simulator runs restorable too.
 12. `hkl_pv.start()` — start the watcher that publishes the orientation, detector centre and axis directions to the `6idb1:` conversion PVs. Deliberately **not** a `default_settings()`: that loop (step 7) runs before the channels are guaranteed connected, and waiting for them there would add seconds to every session start whenever that IOC is down. The first write happens on the watcher's own first tick instead — same visible result, off the startup path.
+
+13. `shutter_suspend.install()` — arm the shutter hold, so a scan pauses while either station shutter is closed and resumes when both are open. After `make_devices()`, since it resolves `station_shutters` out of `oregistry`. Wrapped in `try`/`except` following the `default_settings()` loop's stance — a shutter IOC that is down must not abort session start — but logged **loudly**, because an unprotected session looks exactly like a protected one until the beam goes away.
 
 ### Device configuration (`src/id6_b/configs/devices.yml`)
 
@@ -88,16 +98,20 @@ Key device groups currently active:
 | `id6_b.devices.aps_status.StatusAPS` | APS machine status (read-only) | `status_aps` |
 | `apstools.devices.mb_creator` | CRL (10 lenses) + Mirror1 motor bundles | `crl`, `mirror1` |
 | `apstools.devices.mb_creator` | 4-blade slits; `sl1`–`sl3` add IOC-computed center/size axes, `sl4` drives center/gap directly | `sl1`, `sl2`, `sl3`, `sl4` |
-| `apstools.devices.mb_creator` | Optics table, cryostat carrier, diffractometer table, polarization analyzer | `opty2`, `cryo`, `diff`, `analy` |
+| `apstools.devices.mb_creator` | Optics table, cryostat carrier, diffractometer table | `opty2`, `cryo`, `diff` |
+| `id6_b.devices.pol_analyzer.PolarizationAnalyzer` | Polarization analyzer: `thp`/`tha`/`ttha` + pseudo `energy`; `"track_energy"` | `analy` |
 | `id6_b.devices.filters.FilterBank` | Filter/attenuator bank (transmission + energy source) | `filters` |
 | `id6_b.devices.pva_streaming.PvaStreamControl` | PVA streaming cache control (flag + file name + directory) | `pva_stream` |
 | `id6_b.devices.hkl_pvs.HklConversionPVs` | HKL-conversion PVs (UB matrix, detector centre/distance, axis directions); `"baseline"` | `hkl_pvs` |
 | `id6_b.devices.keithley.Keithley2400` | Keithley 2400 source meter | `keithley2400` |
+| `id6_b.devices.diffractometer.PsicDiffractometer` | Real E6C diffractometer (hkl engine), `EpicsMonochromatorRO` beam; `"baseline"` (h, k, l, six angles, wavelength) | `psic` |
 | `id6_b.devices.diffractometer.sim_creator` | Simulated E6C — `hklpy2.creator` plus `_TargetsFollowMotorsMixin` | `psic_sim` |
-| `id6_b.devices.diffractometer.PsicDiffractometer` | Real E6C diffractometer (hkl engine), `EpicsMonochromatorRO` beam | `psic` |
-| `hklpy2.creator` | E6C psi and q2 engines on `psic`'s real motors, `EpicsMonochromatorRO` beam; `psic_original` is the old creator form of `psic` | `psic_psi`, `psic_q`, `psic_original` |
+| `hklpy2.creator` | E6C psi and q2 engines on `psic`'s real motors, `EpicsMonochromatorRO` beam | `psic_psi`, `psic_q` |
 | `id6_b.devices.lambda_detector.Lambda250kDetector` | Lambda 250K area detector | `lambda250k` |
+| `id6_b.devices.lambda_detector.LambdaROIPositions` | Lambda ROI1–4 position and size (readbacks); `"baseline"` — separate because `lambda250k` must be staged to read | `lambda250k_rois` |
 | `apstools.devices.SimulatedApsPssShutterWithStatus` | Simulated shutter | `shutter` |
+| `id6_b.devices.shutters.StationShutters` | A/B station shutter state, hutch search, B open/close buttons; `"baseline"` | `station_shutters` |
+| `id6_b.devices.beam_control.BeamControl` | Beam-conditioning flags (beam-position feedback); `"baseline"` | `beam_control` |
 
 Several devices are **commented out** in `devices.yml` pending fixes or future work: `lakeshore340`; `scaler2` (live, but its IOC `.NM*` channel names duplicate `scaler1`'s, so both would emit the same data keys); and `mirr`, `rp100`, `pilatus100k`, `vortex` (ported from `bluesky/instrument/devices/` but their IOCs did not respond to `caget`).
 
@@ -138,6 +152,12 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
   `DetectorSetup:PixelDirection1`/`2`) and the three
   `PrimaryBeamDirection:AxisNumber1`/`2`/`3` scalars. Written by
   `plans/hkl_pv_sync.py`; this module is only the write side.
+
+  **Plus `h`/`k`/`l` on `6idb:spec:H`/`K`/`L`** — a *different* prefix
+  (`6idb:`, not `6idb1:`), so it is the `spec_prefix`
+  constructor argument, set in `devices.yml` (`FormattedComponent`
+  `"{spec_prefix}spec:H"`). `kind="omitted"`: `psic` already records h, k, l
+  in every run.
 
   The device **is** labeled `"baseline"`, so the geometry a run was taken with
   is recorded in that run rather than only in the IOC, where the next
@@ -182,6 +202,26 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
   dot; and `PixelDirection1` was listed twice where the second is
   `PixelDirection2`.
 - **`keithley.py`** — `Keithley2400` (prefix `6idb1:K24K:`): `inp` (programmed voltage/current + ranges) and `meas` (sensed voltage/current, `sense_function`) sub-devices, plus `source_function`. Not labeled `"baseline"` — `meas.voltage` reads the EPICS UDF sentinel `9.91e37` whenever the sense function is not voltage. Ported from `bluesky/instrument/devices/keith2400.py`.
+- **`pol_analyzer.py`** — `PolarizationAnalyzer` (prefix `6idb1:`): `thp`
+  (`m22`, stage rotation — selects the σ/π channel), `tha` (`m21`, crystal
+  theta), `ttha` (`m23`, two-theta), and a pseudo `energy` (keV) over
+  `tha`/`ttha` from the Bragg condition (`tha = asin(λ/2d)`, `ttha = 2·tha`).
+  `d_spacing` (Å) and `crystal` are soft config signals, seeded from optional
+  `devices.yml` kwargs or set with `analyzer_setup(d_spacing=…, crystal=…)`;
+  `energy` refuses to move while `d_spacing` is unset. Labeled
+  `"track_energy"`, so `EnergySignal` carries it along on `mv(energy, …)` and
+  `ascan(energy, …)` when `analy.tracking` is on — **off at every session
+  start**; `analyzer_setup(tracking=True)` turns it on. Moving `mono.energy`
+  directly tracks nothing. `analyzer_calc(E=None)` prints the angles.
+  `analyzer_calibrate(E=None, confirm=True)` relabels `tha`/`ttha` to the
+  Bragg angles via `set_current_position` (nothing moves), prints old/new
+  offsets (and the dial, `.DRBV`, if `FOFF` is frozen) plus an undo line. It
+  asks `Apply? [y/N]` first — commands typed in the GUI console *can* answer
+  `input()`; only code the GUI sends itself (poll, bootstrap, MCP) runs with
+  `allow_stdin=False`, and there it prints the numbers and asks for
+  `confirm=False`. `tha`/`ttha` are `AnalyzerMotor` (EpicsMotor + `.DRBV`). In an
+  energy scan, `local_scans._collect_extras` records the energy of every
+  tracking device (it used to name `undulators.ds`, which is commented out).
 - **`lakeshore_controllers.py`** — `LS340Device` for Lakeshore 340 temperature controller (currently disabled in devices.yml).
 - **`diffractometer.py`** — `PsicDiffractometer` (`psic`) and `sim_creator()`
   (`psic_sim`, `hklpy2.creator` with the mixin below added to `class_bases`,
@@ -225,6 +265,78 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
   Tests: `src/id6_b/tests/test_pseudo_targets.py`. In a session started
   before the fix, `for ax in (psic.h, psic.k, psic.l): ax.sync()` clears the
   targets by hand.
+- **`beam_control.py`** — `BeamControl` (prefix `6idb1:`): the beam-conditioning
+  things you *switch* rather than scan. Today just beam-position feedback;
+  it is a container on purpose, since the double-bounce mirror and whatever
+  follows belong here as further components.
+
+  **The flag and the answer are two different PVs.** `feedback` is
+  `6idb1:userCalc1.A` — 1 asks for feedback, 0 turns it off — while
+  `feedback_active` is that record's *output*. The record is the beamline's
+  `Feedback Calc` with `CALC = (A=1 && B=0 && C=0 && D>30)`, so the flag is
+  only one of four conditions and "I turned it on and nothing happened" is
+  the expected confusion. Both are exposed, plus `feedback_calc` (the
+  expression itself, `kind="config"`) so the GUI can *show* what else it
+  depends on rather than this package guessing what B, C and D are. Labelled
+  `"baseline"`: whether feedback was on is worth having in the data file.
+
+  **`feedback_on()` / `feedback_off()` / `feedback_is_on()`** are the console
+  commands, module-level next to the class so there is one owner for what the
+  flag means. They `put()` and return — no RunEngine, no readback check, no
+  approval gate. That is deliberate and asked for: a flag deciding whether a
+  feedback loop runs is not a motion, and routing it through the RunEngine
+  would mean it could not be flipped during a scan, which is when it is
+  wanted. `feedback_is_on()` returns `None` rather than False when the PV
+  cannot be read, the rule `StationShutters` uses.
+
+- **`shutters.py`** — `id6Shutter` (an `ApsPssShutterWithStatus`, unused so far)
+  plus **`StationShutters`** (prefix `PB:06ID:`): the read-only "is it closed?"
+  state of the A-station front-end shutter (`STA_A_FES_CLSD_PL.VAL`) and the
+  B-station secondary shutter (`STA_B_SBS_CLSD_PL.VAL`), with
+  `closed_stations()` and an `is_open` property. Labeled `"baseline"`
+  deliberately: it records the shutter state into every run at open and close,
+  so "was there beam?" is answerable from the data file rather than only from
+  memory. Open/close control is **not** wired up — nothing in this package
+  operates the **A**-station shutter.
+
+  **The B-station shutter can be opened and closed**, and those two buttons
+  are the only writable things on this device: `open_button` (`6ida1:AcO6`)
+  and `close_button` (`6ida1:AcO5`), momentary `bo` records on the A-station
+  IOC — a third and fourth PV family alongside the two PSS prefixes, so all
+  of them are constructor arguments declared in `devices.yml` rather than
+  buried here. Both are `kind="omitted"`, so they stay out of the baseline,
+  and the way to use them is `plans/shutter_plans`.
+
+  **Their enum labels describe the relay contact, not the shutter, and the
+  two relays are wired opposite ways round.** At 1 the *open* button reads
+  `"Closed"` and the *close* button reads `"Open"` — in both cases the
+  opposite word to what the button does. Reading `AcO6 == "Closed"` as "the
+  shutter is shut" gets it exactly backwards; `a_closed`/`b_closed` are what
+  answer that.
+
+  **The PSS status PVs are not the route, and that was checked.**
+  `PA:06ID:STA_B_SBS_OPEN_PB` / `..._CLOSE_PB` exist and look like the obvious
+  answer, but every `PA:`/`PB:06ID:` channel is served read-only through
+  `s6pvgate` — `write_access` is False for this account — so a write to them
+  is refused by Channel Access security. The beamline's own `6idb_hutch.adl`
+  displays those lights and offers no control widget either.
+
+  **The hutch search lights are here too**, `a_searched` / `b_searched` on
+  `PA:06ID:STA_{A,B}_SEARCHED_PL.VAL`. Same `DBF_ENUM` and the same
+  never-as-a-string trap as the closed lights, with the sense **inverted**:
+  `[1] ON` = searched, so 1 is the good state on these and the bad state on
+  those. `is_searched()` and `is_closed()` return `None` rather than False
+  when the PV cannot be read, because "not known to be searched" is a reason
+  to keep waiting and "known not to be searched" is not the same answer.
+
+  **Never read these two as strings.** Both PVs are `DBF_ENUM` with `[0] OFF` =
+  open and `[1] ON` = closed, so `signal.get()` returns the `int` `1` when shut
+  — which is already the boolean `SuspendBoolHigh` wants, with no inversion.
+  But `get(as_string=True)` returns `"ON"`/`"OFF"`, and `bool("OFF")` is
+  `True`: the polarity would flip silently and every scan would hold whenever
+  the beam was *available*. The rule is stated here, in
+  `suspenders/shutter_suspenders.py`, in `devices.yml` and next to the GUI
+  indicator, because nothing about the failure looks like a type error.
 - **`lambda_detector.py`** — `Lambda250kDetector` area detector with HDF5, ROI (1–4), and stats (1–5) plugins. **Enabled** in `devices.yml` with labels `["detector", "detectors"]` (no `"baseline"` — area detectors require `stage()` before reading and must not be in the baseline stream). Implements the `CountersClass` interface: `plot_options` returns `["Stats1"…"Stats5"]`; `select_plot(channels)` sets `Kind.hinted` on selected stats; `plot_signals` maps those names to the `statsN.total` signals for the GUI's Detectors tab. Call `configure_lambda(lambda250k)` after enabling to wire up ROI/stats ports and set default kinds.
 
   **`stats5` is the whole frame; `stats1`–`stats4` are not.** `configure_lambda`
@@ -240,19 +352,42 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
   trusting the number (high clipping caps `max_value` and the "too bright"
   branch can then never fire).
 
-  **`setup_images()` and `save_image_flag` do not exist on this class**, despite
-  `_setup_paths` (`local_scans.py:165-167`) probing for them with `getattr`. The
-  probe therefore always fails and the Lambda is skipped: no per-scan HDF5 path
-  is configured for it and no NeXus `ExternalLink` is built. That is worth
-  knowing before adding them — `auto_attenuation` drops rejected events, and
-  every dropped event still triggered the detector, so a frame and its datum
-  exist with no event pointing at them. Today that is only stray files, because
-  the accepted event still references its own datum; the day the NeXus writer
-  starts assuming frame index equals event index, it stops being harmless.
+  **One HDF5 file per scan.** `hdf1` is `MyHDF5Plugin(FileStoreHDF5PerScan,
+  HDF5Plugin_V34)` — the mixin is `devices/ad_filestore.py`, adapted from
+  POLAR's `FileStoreHDF5IterativeWriteEpicsName`. At stage it puts the plugin
+  in `Stream` mode with `capture=1`, so every frame of the scan goes into one
+  file that closes at unstage ("AD_HDF5" handler; it used to be one file per
+  point, "AD_HDF5_SINGLE"). `setup_images()` / `save_image_flag` exist now, so
+  `_setup_paths` names the file
+  `/home/beams18/USER6IDB/Data/lambda/<experiment_path relative to the first of
+  LAMBDA_BASES>/<base>_NNNNN.h5` (same number as the master). `LAMBDA_BASES` is
+  `(~/Data, ~)`, so with the GUI's working directory at
+  `/home/beams18/USER6IDB/Data` (the current setup) sample `test` writes
+  masters to `Data/test/` and images to `Data/lambda/test/`. **It is under `Data/lambda/`, not beside the master,
+  because that is the only tree the IOC has write permission on**; the IOC
+  gets the same folder as `/net/s6iddserv/export/beams18/USER6IDB/Data/lambda/...`
+  (`LAMBDA_IOC_DATA` / `LAMBDA_LOCAL_DATA`, translated by `ioc_path()`). The
+  NeXus link is relative to the master's folder (`../lambda/test/…`), which
+  HDF5 resolves against the master file, not the cwd — so copying the whole
+  `Data/` tree keeps it working, moving the master alone does not. An experiment outside the home
+  directory keeps its full path under `Data/lambda/`, with a warning. Outside
+  `local_scans` (a plain `bp.count`) it falls back to the old date directory
+  with a unique name. `save_images_off()` / `save_images_on()` switch writing
+  for the next scan. Ophyd's stock `FileStorePluginBase` cannot do this: its
+  `stage()` always invents its own file name.
+
+  **Frame index ≠ event index under `auto_attenuation`, by design.** Every
+  trigger — including retakes that are dropped — writes a frame, and its
+  datum's `point_number` is that frame's index in the file, so an accepted
+  event always resolves to its own frame through databroker. For readers of
+  the file directly, `hdf1.frame_index` (a soft signal, in every event) records
+  the same index: row *n* of the primary stream is frame
+  `lambda250k_hdf1_frame_index[n]` of the file. Never assume they are equal.
+  See `docs/lambda_one_file_per_scan.md` for the change and how to undo it.
 
 ### Key configuration files (`src/id6_b/configs/`)
 
-- **`iconfig.yml`** — master instrument config: databroker catalog name (`6idb`), metadata defaults, SPEC/NeXus enable flags, BEC settings, DM_SETUP_FILE path. Contains `AREA_DETECTOR: HDF5_FILE_TEMPLATE: "%s/%s_%05d"` used by `local_scans` to build per-scan output file paths. Also `GUI: AUTO_SETUP:`, the session defaults the GUI applies at startup — see `gui/session_setup.py`.
+- **`iconfig.yml`** — master instrument config: databroker catalog name (`6idb`), metadata defaults, SPEC/NeXus enable flags, BEC settings, DM_SETUP_FILE path. Contains `AREA_DETECTOR: HDF5_FILE_TEMPLATE: "%s/%s_%05d"` used by `local_scans` to build per-scan output file paths. Also `GUI: AUTO_SETUP:`, the session defaults the GUI applies at startup — see `gui/session_setup.py`. `RUN_ENGINE:` carries **two** metadata blocks and the split matters: `DEFAULT_METADATA:` is reapplied over the stored `RE.md` at every start (so it is for values that must not drift — `beamline_id`, `instrument_name`, `databroker_catalog`), while `INITIAL_METADATA:` is only a seed for a fresh working directory and is what lets `proposal_id` be set once and carry over — see startup step 2.
 - **`devices.yml`** — active device definitions (Guarneri YAML). The `hklpy2.creator` entries for real diffractometers (`psic`, `psic_psi`, `psic_q`) use a `beam_kwargs` key to configure `EpicsMonochromatorRO` as the beam source — this is the native hklpy2 way to link the HKL solver wavelength to EPICS monochromator PVs:
   ```yaml
   beam_kwargs:
@@ -266,7 +401,7 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
 
 ### Utilities (`src/id6_b/utils/`)
 
-- **`run_engine.py`** — Module-level `RE`, `bec`, `peaks` and `cat` placeholders, all `None`. `startup.py` populates them after `init_RE()` (`cat` at `startup.py:84`). Plans import the module (not the names) so they see the live values at call time: `from ..utils import run_engine as _re_module; _re_module.RE.md[...]`.
+- **`run_engine.py`** — Module-level `RE`, `bec`, `peaks`, `cat` and `sd` placeholders, all `None`. `startup.py` populates them after `init_RE()` (`cat` at `startup.py:84`). Plans import the module (not the names) so they see the live values at call time: `from ..utils import run_engine as _re_module; _re_module.RE.md[...]`.
 
 - **`peak_statistics.py`** — pure `peak_statistics(x, y)` → `{"cen", "com", "max", "min", "fwhm"}`. Definitions copied from `bluesky.callbacks.fitting.PeakStats` so the numbers match the `cen` table BEC prints: `max`/`min` are `(x, y)` pairs, `com` is the intensity-weighted mean, `cen` the mean of the interpolated half-maximum crossings, `fwhm` their span. Returns `None` for a statistic that is undefined (fewer than 2 points, all-NaN, a flat curve). NaNs are dropped pairwise first — monitor division produces them wherever the monitor read zero. **No ophyd, Qt or bluesky import at module scope**, deliberately: the GUI process and the kernel both import it, which is what keeps the Scan plot buttons and the `cen()` plan from drifting apart.
 
@@ -300,12 +435,44 @@ RE(bp.count(counters.detectors))
 
 - **`experiment_utils.py`** — `ExperimentClass` + singleton `experiment`. Manages experiment paths: `base_experiment_path`, `sample`, `file_base_name`. `experiment_path` property returns `base_experiment_path / sample`. Call `experiment_setup()` once per session before running local scans. Also exports `experiment_change_sample()`. No DM/ESAF/proposal dependencies.
 
+  **`sample` and `file_base_name` are remembered between sessions**, in
+  `~/.config/APS/id6b-session.yml` (override with `$ID6B_SESSION_STATE`;
+  `session_state_path()` / `load_session_state()` are the accessors). They are
+  **properties**, not plain attributes, and the saving happens in their
+  setters — because `gui/spec_bridge.py` assigns them directly
+  (`experiment.file_base_name = clean`), so a hook in `setup()` or
+  `change_sample()` would miss the New-data-file button, which is where they
+  are most often changed. `_written_state` suppresses a rewrite when nothing
+  actually changed, so the 1 Hz GUI poll costs no disk traffic.
+
+  **Not the cwd, and not `base_experiment_path`.** The file is under `$HOME`
+  because `setup()` **chdirs**, so a relative path would be written somewhere
+  other than where the next session looks for it. And the base path is
+  deliberately *not* saved: restoring it would silently chdir a GUI started in
+  a different directory back into an old experiment. Saving never raises — an
+  unwritable `$HOME` logs a warning and the session carries on.
+
+  Writing happens here so the console counts too; the **restore is GUI-only**
+  — see `gui/session_setup.py`.
+
 ```python
 from id6_b.utils.experiment_utils import experiment_setup
 experiment_setup("/data/2024-1/user_name", sample="MyFilm", base_name="scan")
 # or interactively:
 experiment_setup()
 ```
+
+- **`magics.py`** — `Id6bMagics(BlueskyMagics)`, registered by `startup.py`
+  in place of apsbits' `register_bluesky_magics()`. Keeps bluesky's `%wa` and
+  `%ct`, **replaces `%mov`/`%movr`**, and adds `%ca h k l` (calls `ca()`,
+  nothing moves), `%ubr h k l` and `%uan delta eta`. `mov`/`movr` work without
+  the `%` (automagic); `%ca`/`%ubr`/`%uan` need it, since the functions
+  `ca()`/`ubr()`/`uan()` share the names. The replacement is the point:
+  bluesky's magics run on a private `BlueskyMagics.RE`, so a magic move
+  skipped the shutter hold and the preprocessors and was *aborted* on Ctrl-C.
+  These run the session's own `local_scans.mv`/`mvr` (and `br`/`an`) on
+  `_re_module.RE` — exactly the typed `RE(...)` form. Arguments are split on
+  whitespace or commas and `eval`'d in the session namespace.
 
 - **`hkl_utils_pete.py`** — the spec-like console API for hklpy2 (`wh`, `ca`,
   `br`, `ubr`, `setmode`, `setaz`, `setor0/1`, `compute_UB`, …). `startup.py`
@@ -317,6 +484,14 @@ experiment_setup()
   `try` and it predates the repo's Ruff rules, so it carries ~40 legacy lint
   errors; leave the old code as it is and keep new additions clean rather than
   reformatting the file.
+
+  **`ubr()`/`uan()` run on the session RunEngine**, via `_session_re()`:
+  they are exactly `RE(br(...))` / `RE(an(...))`. They used to run on the
+  module's own second `RunEngine` (still built at import, now unused), which
+  skipped the shutter hold and aborted on Ctrl-C. Two bugs fixed with it:
+  `br()` and `an()` called `bps.mv` with `bps` never imported, and `an()`
+  read an undefined `args` — so `RE(br(...))` and `RE(an(...))` both raised
+  `NameError`. `uan` now takes `(delta, eta)`.
 
   **Configuration files** — `write_diffractometer_config_file(filename,
   overwrite)`, `read_diffractometer_config_file()` and
@@ -382,6 +557,74 @@ experiment_setup()
   deliberately left alone, so restoring a configuration cannot silently
   retarget motors.
 
+### Suspenders (`src/id6_b/suspenders/`)
+
+- **`shutter_suspenders.py`** — hold a scan while a station shutter is closed.
+  One `bluesky.suspenders.SuspendBoolHigh` per shutter on the
+  `station_shutters` signals: the RunEngine **pauses** when either trips and
+  resumes the plan where it left off once both are open again, so a beam dump
+  costs the points it lasted rather than the whole scan. Without it a scan
+  carries straight on through a dump and records points with no beam that are
+  indistinguishable from real data afterwards. Ported from POLAR's
+  `id4_common/suspenders/`.
+
+```python
+shutter_suspend                      # settings, and which shutters are shut
+shutter_suspend_setup(settle=10)     # longer wait after a reopen
+shutter_suspend.enabled = False      # bypass; settings kept
+```
+
+  Same singleton-plus-`*_setup()` shape as `pva_stream` and `auto_atten`,
+  including the atomic setup that snapshots `__dict__`, applies, validates and
+  rolls back. **On by default** — `startup.py` arms it (step 13), so being
+  unprotected is the deliberate act.
+
+  Five details worth keeping:
+
+  - **Two suspenders, not one, and that is what "both open" means.** The
+    RunEngine resumes only when every installed suspender is clear, so
+    "hold if A *or* B is closed, resume when A *and* B are open" needs no
+    logic here at all.
+  - **`enabled` and `settle` are properties whose setters act.**
+    `shutter_suspend.enabled = False` is a real bypass — it calls
+    `RE.remove_suspender()` — rather than setting an attribute nothing reads.
+    `settle` rebuilds the suspenders, because `sleep` is fixed at
+    `SuspendBoolHigh` construction. `_sync()` logs rather than raising, so an
+    assignment at the prompt cannot fail with a traceback.
+  - **Install and remove go through `RE.install_suspender()` /
+    `RE.remove_suspender()`**, not the raw `susp.install(RE)` / `susp.remove()`
+    POLAR uses, which leave stale entries in `RE._suspenders`. `RE` is reached
+    through `from ..utils import run_engine as _re_module` — a from-import
+    would freeze it at `None`.
+  - **The rollback calls `_rebuild()` as well as restoring `__dict__`.** A
+    failed `shutter_suspend_setup` may already have installed or removed
+    suspenders, so putting the settings back is only half of putting the
+    session back.
+  - **The default settle is 5 s**, because the beam is not immediately stable
+    on a reopen and 0 s resumes into the transient.
+
+  - **The point in progress is re-taken.** A suspended plan rewinds to its
+    last checkpoint, so the point being counted when the shutter closed is
+    taken again on resume and both land in the run **with the same
+    `seq_num`** — a suspended 6-point `count` records 7 events. Measured on a
+    live RunEngine, not inferred. It is the behaviour worth having (the
+    repeated point is the one taken as the beam went away), but anything
+    downstream assuming one row per requested point has to cope with it.
+
+  **`open_b_shutter()` / `close_b_shutter()` park this hold**, rather than
+  fighting it — see `plans/shutter_plans.py`. A close leaves it off while B
+  is shut and the next open puts it back, because an armed hold on a closed
+  shutter blocks the *start* of every later plan.
+
+  **The bypass applies to the next scan, not to one already held**, and that
+  limitation is in the GUI caption rather than only here. A held scan owns the
+  kernel's shell channel, so an Apply queues behind it and runs only once the
+  scan ends. To release a scan that is holding: open the shutters, or press
+  **Ctrl-C** in the console — the interrupt travels on the control channel and
+  works while the shell channel is blocked. Lifting this would need a bypass
+  flag the suspender re-reads from a file or a soft PV; deliberately out of
+  scope.
+
 ### Plans (`src/id6_b/plans/`)
 
 - **`sim_plans.py`** — simulation-only plans for testing (`sim_count_plan`, `sim_rel_scan_plan`, `sim_print_plan`)
@@ -401,6 +644,27 @@ experiment_setup()
   `ascan`/`grid_scan` is `if per_step is None and (fixq or auto_atten.ready)`,
   and `count` — which has no `per_step` — gets `one_local_shot` as its
   `per_shot` instead.
+
+  **`rel_grid_scan` overrides `extents`, and has to.** bluesky builds that key
+  inside `grid_scan` out of the *arguments*, and under
+  `relative_set_decorator` those are offsets while the readback in every event
+  is absolute — so a mesh from `-1, 1` on a motor sitting at 5 is recorded as
+  running `-1 … 1` and every point it takes falls outside its own declared
+  range. Anything that maps a reading onto the mesh from that pair then puts
+  the whole scan in one corner cell: the GUI's Scan plot showed a single
+  square, and BEC's `LiveGrid`, which takes its `extent` from the same key,
+  had it too. `_relative_origin()` reads each motor first and the plan records
+  the absolute range instead, which works because bluesky's `grid_scan` ends
+  its own metadata with `_md.update(md or {})` — the caller's `md` wins.
+
+  Two details. `_relative_origin` **mirrors bluesky's private
+  `__read_and_stash_a_motor`** — a `Locatable`'s setpoint, else `.position`,
+  else the first hinted field of a read, in that order — because that is what
+  `relative_set_wrapper` offsets from, and a different source here would put
+  the recorded extents somewhere the scan never went. And the override is
+  skipped when the caller passed `extents` in `md`, so it stays overridable.
+  Nothing else changed: `plan_args` still records the relative arguments that
+  were actually typed, which is the honest account of what was asked for.
 
 ```python
 # One-time setup per session:
@@ -431,9 +695,49 @@ attenuation_setup(
     low=200, high=3000,
     counter_signal=lambda250k.stats5.array_counter,
     factor=10,                                    # or AUTO (default): calculated
+    after_scan=CLOSED,                            # the default; "min", 1e-6, None
 )
 auto_atten.enabled = False                        # off, settings kept
 ```
+
+  **A scan ends with the filters parked, and by default that means closed.**
+  `after_scan` is `CLOSED` (`"closed"`), so the transmission is written to
+  `min_transmission` — 1e-10 unless raised, which is below anything the bank
+  can realize and therefore every absorber it has — when the scan finishes.
+  Without it the detector is left facing the beam at whatever transmission the
+  *last point* happened to need, which is only safe if nothing brighter
+  follows. `SCAN_MIN` (`"min"`) parks at the most attenuated transmission that
+  scan actually ran at instead: it protects against the brightest point that
+  scan saw and costs the next scan nothing, where `CLOSED` costs an extra
+  exposure or two at the next scan's first point (many more with a small fixed
+  `factor`, which walks back open one step at a time). A number parks there,
+  and `None` restores the old behaviour of leaving the filters alone.
+
+  Five details worth keeping:
+
+  - **It is a `finalize_wrapper`, so it runs on a Ctrl-C abort and on an
+    exception as well as on a clean finish** — the aborted scan being exactly
+    when the filters are least likely to be where anyone expects. Measured on
+    a real RunEngine for all four exits, including the case that matters most
+    in the other direction: a scan merely **paused** does *not* park, and
+    resuming carries on and parks at the true end. The shutter suspender
+    pauses scans routinely, so parking on a pause would attenuate to nothing
+    every time the beam dipped.
+  - **`attenuation_decorator()` sits outside `subs_decorator`** in `count`,
+    `ascan` and `grid_scan`, so the write lands after the run has closed. The
+    baseline stream is read at close, and a transmission the scan never
+    counted at has no business being the value recorded there.
+  - **The clamp applies to the parked value too**, `min_transmission` included
+    — raising the floor to stop the loop attenuating past some point stops the
+    parking there as well, which is the only reading of `min_transmission`
+    consistent with its own docstring.
+  - **`SCAN_MIN` on a scan that recorded nothing leaves the filters alone.**
+    A scan that died before its first point established no transmission as
+    safe, and inventing one would be a guess dressed up as a measurement.
+  - **`park_filters()` cannot raise.** It runs from the `finalize`, where an
+    exception would mask whatever ended the scan; a failure is logged, and it
+    says the detector may be left exposed rather than only that a write
+    failed.
 
   **Rejected readings are `drop`ped, not saved**, which is the whole reason
   this is a `take_reading` hook built from `create`/`read`/`drop`/`save` rather
@@ -613,6 +917,15 @@ hkl_pv.push()                             # write once, by hand
     logged once.
   - **`hkl_pv_wrapper` never lets a push kill a scan** — the failure is logged
     and the plan runs. A bookkeeping PV is not worth an aborted run.
+  - **h, k, l are the diffractometer's readback**, `diffractometer.position`
+    (computed from the motors), published to `6idb:spec:H`/`K`/`L` — not the
+    pseudo axes' targets, which go stale when an angle is moved directly (see
+    `_TargetsFollowMotorsMixin`). They follow at the watcher's `interval`
+    (1 s; `hkl_pv_setup(interval=0.2)` for faster), so during a move or scan
+    they lag by up to one tick. Compared with `HKL_TOLERANCE` (1e-6) rather
+    than `TOLERANCE`, so encoder jitter does not cause a write every tick, and
+    they are left out of the "HKL PVs updated" log line, which would otherwise
+    fire every second of every scan. Tests: `tests/test_hkl_pv_spec.py`.
   - **`DetectorSetup:Distance` is exposed but not synced**, because nothing on
     the Bluesky side sources it. Set it directly
     (`hkl_pvs.distance.put(400.644)`); `repr(hkl_pv)` reports what it holds
@@ -625,9 +938,337 @@ hkl_pv.push()                             # write once, by hand
   `lambda250k.image_cen(x, y)`. Any future area detector carrying those two
   attribute names works by passing `detector=` to `hkl_pv_setup`.
 
+  **`lambda250k.image_distance(mm)`** is the console route to
+  `DetectorSetup:Distance` — it writes `hkl_pvs.distance` (found through
+  `oregistry` by `Lambda250kDetector.DISTANCE_DEVICE`) and returns the value
+  read back; with no argument it only reads. The unit is **mm**.
+
   Not included, and additive on top of `_gui_*` wrappers over `hkl_pv_setup`
   when wanted: a Detectors-tab group and MCP tools, in the shape of
   `gui/pva_bridge.py` and `gui/atten_bridge.py`.
+
+- **`mirrors.py`** — the double-bounce mirror pair: strip selection, and
+  mirror2 tracking mirror1.
+
+```python
+RE(mirror_strip("mirror1", "Pd sagittal focus"))
+RE(mirror_y(angle=2.6))              # mirror2 follows
+RE(mirror_y(angle=2.6, track=False))
+double_mirror                         # settings, positions, tracked target
+double_mirror_setup(offset=-0.1)      # persisted
+```
+
+  **The geometry was measured, not assumed.** Mirror1 pitched θ deflects the
+  beam by *2θ*, so `mirror2.y_avg = mirror1.y_avg + 2·θ·1590/1000 + offset`
+  with θ in mrad, and `mirror2.y_angle = -θ`. Checked against the live
+  machine: at θ = 2.6 mrad the mirrors sat 8.168 mm apart, where `2·θ·L`
+  predicts 8.268 and `θ·L` predicts 4.134. The ~0.1 mm left over is what
+  `offset` is for — set it to −0.1 and the computed height is 9.368, exactly
+  where mirror2 is. It is an operator-settable number seeded at 0, not a
+  constant smuggled into the formula.
+
+  Four decisions, all the operator's rather than mine:
+
+  - **Tracking is a coupling at move time, not a background follower.**
+    `mirror_y` sends all four axes in one `mv`, so the pair arrives together
+    rather than the beam walking across mirror2 while it catches up. Nothing
+    here moves a mirror on its own, and a move made from the console or an
+    MEDM screen is not chased. That is what "tracking" already means in
+    `devices/energy_device.py`.
+  - **Strips are independent per mirror** — picking one on mirror1 never
+    moves mirror2. The names do pair up physically (Pd sagittal ↔ Flat Pd,
+    and so on, which is how the mirrors are set today), but nothing enforces
+    it.
+  - **Strip positions are editable and remembered**, in
+    `~/.config/APS/id6b-mirrors.yml` (`$ID6B_MIRROR_STATE` overrides) — they
+    are a calibration, not a constant. `_load()` takes only *known* strip
+    names and only values that parse as numbers, so a stale or hand-edited
+    file contributes what it can rather than inventing a strip that is not on
+    the mirror.
+  - **`distance` and `tolerance` are not persisted** — one is a property of
+    the installation and the other a display choice, neither something a
+    session should inherit silently.
+
+- **`shutter_plans.py`** — `open_b_shutter()`, `close_b_shutter()` and
+  `wait_for_searched()`. The first waits for the B hutch search, presses
+  `6ida1:AcO6`, releases it, and confirms the closed light went out; the
+  second presses `6ida1:AcO5` and confirms it came on.
+
+  **The two shutter commands are functions, not plans — call them bare, not
+  through `RE()`:**
+
+```python
+open_b_shutter()                     # waits for the search as long as it takes
+open_b_shutter(timeout=1800)         # ...or gives up after half an hour
+close_b_shutter()                    # and back again
+RE(wait_for_searched("B"))           # this one *is* a plan
+```
+
+  **Because the shutter hold and a shutter command are directly at odds, in
+  both directions.** `RunEngine.__call__` checks every suspender *before the
+  plan starts* (`run_engine.py:934-950`) and waits if any is tripped — so
+  with B closed the hold is tripped and the one plan that would open it is
+  the one plan that cannot start:
+
+  ```
+  At least one suspender has tripped. The plan will begin when all
+  suspenders are ready. Justification:
+      1. Signal b_closed is high
+  Suspending... To get to the prompt, hit Ctrl-C twice to pause.
+  ```
+
+  And a *close* suspends itself: the moment the button takes effect the
+  closed light comes on, the hold trips, and the plan is held inside its own
+  confirmation loop. Neither is fixable from within the plan — the first
+  check happens before its first message — so `_run_unheld()` lifts the hold
+  around the `RE()` call. That is the whole reason these two are functions;
+  all of this was measured against a real RunEngine with a real
+  `SuspendBoolHigh`.
+
+  **And it does not simply put the hold back, because that traps the next
+  command.** Restoring an armed hold onto a shutter that is now closed leaves
+  it tripped: the close returns fine in 0.2 s, and it is whatever is typed
+  *next* that blocks with that same message and no prompt — the worst version
+  of the bug, because the command that caused it looked as though it had
+  worked. So the hold goes back on only if B ends up **open**. Closed (or
+  unreadable), it stays off, says so in one printed line naming both ways
+  back, and `_hold_parked` remembers that it is owed so the next successful
+  `open_b_shutter()` re-arms it.
+
+  A deliberately closed shutter is not a beam dump: the hold exists to stop a
+  scan recording points with no beam, and nobody is scanning through a
+  shutter they just shut on purpose. The hold's actual job is untouched — a
+  scan started while B is closed still waits, verified separately — and an
+  operator who had it off all along still has it off after both commands.
+  The Scan tab's status line reads `shutter_suspend.enabled`, so a parked
+  hold shows there as off rather than silently pretending.
+
+  `open_b_shutter_plan()` / `close_b_shutter_plan()` are the generators
+  underneath, for composing into a larger plan — there the caller owns the
+  suspender problem. Typing `RE(open_b_shutter())` by mistake is harmless
+  rather than confusing: the function runs and returns `RE`'s own `()`, and
+  `RE(())` is an empty plan.
+
+  Five details worth keeping:
+
+  - **The release is a `finalize_wrapper`, not the line after the press.**
+    The button is momentary, and a Ctrl-C landing inside the hold would
+    otherwise leave it held with nothing to notice. Tested: paused mid-hold
+    the button reads 1, and after the abort it is back to 0.
+  - **`_WriteOnly` again**, imported from `auto_attenuation` as
+    `pva_streaming` does. A momentary `bo` that self-resets would never read
+    back the 1 that `EpicsSignal.set` polls for, and its write timeout is
+    None — "wait forever".
+  - **The search is re-read immediately before the press.** Minutes may pass
+    in the wait and a hutch can drop out of search again; the PSS would
+    ignore the press either way, but "stopped being searched" and "did not
+    open" send the operator to different places.
+  - **The result is confirmed, not assumed** — it waits up to `confirm`
+    seconds for `b_closed` to go out, and the failure names the two things
+    worth checking (the A-station front-end shutter, and a PSS fault) rather
+    than only reporting a timeout.
+  - **`close_b_shutter` is not the mirror image.** It has no search check:
+    closing is allowed whatever the hutch state, and refusing to close a
+    shutter over an unreadable status PV would be the wrong way round. Its
+    failure message differs for the same reason — if the close cannot be
+    confirmed, the advice is to close it from the hutch panel and not to rely
+    on the beam being off.
+
+  The PSS is the interlock, not this module: it will not open an unsearched
+  hutch whatever is written to the button. The search check exists so the
+  command *waits* rather than pressing a button that would do nothing.
+
+  **A scan already held by the hold cannot be rescued by these**, for the
+  reason the Scan tab's caption gives: a held scan owns the console, so
+  there is nowhere to type. Ctrl-C first, then `open_b_shutter()`.
+
+- **`flyscan.py`** — `flyscan(motor, start, stop, num, period, exposure=None)`,
+  `flylup` (relative, returns), `flygrid(step, s, e, n, fly, s, e, frames,
+  period, snake=False)` and `flyrel_grid`, ported from 3-ID-C's
+  `flyscan_3idc.py`: one `EpicsMotor` at constant
+  velocity while the Lambda acquires freely; no hardware trigger. Frames are
+  paired with positions afterwards by IOC timestamp
+  (`utils/flyscan_analysis.py`), and the master file gets `/entry/images`
+  (external link to `/entry/data`) plus `/entry/flyscan_data` (a virtual
+  dataset of the in-range rows, three positions per frame, the default
+  plot). `utils/flyscan_repair.py` (`id6b-flyscan-repair MASTER`) rewrites
+  that group when it could not be written at scan end. `flyscan_preview()`
+  returns the geometry and any refusal without moving.
+
+  **One engine, `_fly_plan`, runs all four**, as N fly lines inside **one
+  run, one staging and one HDF5 file**: the cam is started and stopped per
+  line while `hdf1` keeps capturing (Stream mode). Between lines `.VELO` is
+  put back so the run-up is at the motor's own speed, and the step axis moves
+  at the same time. Each finished line writes an event to a **`fly_lines`
+  stream** (`fly_line`, `fly_line_t_start`/`_t_end`/`_p_start`/`_p_end`, step
+  readback), and `flyscan_analysis._pair_by_line` pairs each line on its
+  own — necessary, since every grid line covers the same fly range and
+  whole-run pairing would admit every run-up frame in between. Line *k* owns
+  frames and motor samples from its `t_start` to the next line's, plus the
+  motor sample just before (the motor sits still at the run-up, so CA posts
+  nothing). `snake=True` reverses odd lines; both directions' run-ups are
+  checked against the soft limits. The relative plans wrap `_fly_plan` in
+  `reset_positions_wrapper` and record absolute `extents`.
+
+  **A fly grid uses `hints["fly_gridding"]`, not `"gridding"`.** BEC's
+  `LiveGrid` places points by *event number*, and a fly line emits run-up and
+  run-out frames beyond its share of `shape`, so it would index past the end
+  and the callback error would abort the scan. BEC falls back to
+  `LiveScatter`. The Scan plot tab accepts either key, but **places a fly
+  grid's frames by order, not by fly-axis readback**: row from the step
+  readback (exact), column = the frame's count within that row, from the far
+  end on a snake's odd rows (`_fly_counts`, `_grid_indices`). A fly frame's
+  readback is the motor position when the frame was *counted*, and frames
+  counted in one 20 ms tick share it, so rounding to the nearest column
+  doubled some cells and left their neighbours empty — a mesh of black
+  holes. Extra frames past a row's `shape` are counted as off the mesh.
+  `fly_lines` is in `bec.noplot_streams` (startup.py) and its signals are
+  `kind="normal"`, so neither plotter draws the bookkeeping. Live-tested with BEC and a SPEC
+  writer subscribed: both cope with the extra streams.
+
+  GUI and MCP: `scancode` gives the fly plans the existing layouts (`flyscan`
+  = one-axis `ascan` with a period; `flygrid` = two-axis `grid_scan`, step
+  axis first) plus `snake=`/`exposure=`, via `FLY_PLANS`, `is_fly()`,
+  `fly_axis_index()`. The Scan tab hides detectors, monitor counts and fixq for
+  them and asks the kernel's `_gui_fly_preview` (`gui/fly_bridge.py`) for
+  speed and run-up/out, debounced; a refusal there disables Scan.
+  `_gui_scan_options()` returns `fly_axes` (`isinstance EpicsMotor`). The MCP
+  `run_scan` takes the fly plans, `snake` and `exposure`; its guard checks
+  `_gui_fly_preview`'s `moves` — run-up and run-out, not start/stop.
+
+  Tested on hardware (`psic.phi` 0→2°, 41 frames at 0.15 s): 55 frames
+  written, 42 in range, positions −0.010…1.937° in 0.0476° steps.
+
+  Six things differ from 3-ID-C, each forced by this IOC:
+
+  - **Frames are indexed by row, not `NDArrayUniqueId`.** The Lambda driver
+    numbers frames itself with a counter that never resets (UniqueId ≈3.5e6
+    while `cam.ArrayCounter` ≈1.2e6), so 3-ID-C's `frame_index = UniqueId`
+    would point millions of rows past a 50-frame stack. One file per scan
+    makes the row the frame; UniqueId is kept as `unique_id`, for reference.
+  - **`ImageMode` is `Multiple`.** The writable PV offers only
+    Single/Multiple, but `ImageMode_RBV` — where ophyd gets `enum_strs` —
+    lists Continuous too, so ophyd would accept the word and the IOC refuse it.
+  - **The file is the per-scan HDF5 plugin's** (`ad_filestore.py`, named by
+    `_setup_paths`), not 3-ID-C's overrides and `{det}_files` symlinks;
+    `num_capture` stays 0. The NDAttributes are at
+    `/entry/instrument/NDAttributes` (`flyscan_analysis.ND_ATTRIBUTES`).
+  - **`Codec1` is made blocking for the scan.** It feeds `HDF1` (LZ4) and is
+    otherwise non-blocking with a 30-frame queue, so a drop there would never
+    show in the HDF5 plugin's `DroppedArrays`. Both counters are checked.
+  - **The detector is never read**, only its counters, `plot_signals` and the
+    motor: its image key needs a trigger, which a fly scan never sends.
+  - **`clear_checkpoint`**: a suspension (shutter hold) or Ctrl-C aborts
+    through the cleanup instead of resuming half-way.
+
+  `Lambda250kCam` gained `acquire_busy` and `wait_for_plugins` for it (both
+  exist on s6lambda1:, ADCore 3.14). The drain checks are polled reads
+  rather than `SubscriptionStatus(run=True)`, which raced its own first
+  callback here and logged `InvalidState`.
+
+  **Speed tuning, all measured on `psic.phi`** (a 5 s line went from 81+ s
+  to 11.4 s per scan, and 51 frames now land 0.0200° apart):
+
+  - **`/entry/flyscan_data` is written by a daemon thread**
+    (`start_flyscan_products`), not in the plan. The Lambda file is not
+    visible on this host during acquisition at all and appears 0.1–46 s
+    after capture stops (listing the directory does not hurry it), and the
+    plan used to sit through that. `/entry/images` is still linked in the
+    plan (a dangling external link is fine). The thread works from a
+    `_RunSnapshot` copied out of the catalog in the plan, so it never reads
+    the catalog while the RunEngine inserts the next scan. `flyscan_wait()`
+    joins pending writers, for macros. A session that exits first loses the
+    group; `id6b-flyscan-repair` restores it.
+  - **Exactly `num` points per line, one per nominal position**, in both
+    the primary stream and `/entry/flyscan_data`. The analysis
+    (`_pair_by_line`, given `md["num_frames"]`) pairs a step wider than the
+    range, then assigns each frame to the nominal point nearest its
+    **exposure centre** — indexed against **one phase offset per line**
+    (circular mean of the frames' fractional positions), keeping the closest
+    frame per point. Per-frame rounding failed at half-step phase (two
+    frames on one point, none on the next), and selecting by exposure start
+    gave 10 or 11 per line (scan 17: 118 points and 128 events for an
+    11 × 11 grid; now 121 and 121). `monitor_loop` applies the same
+    half-step window live, to each frame's **exposure centre from IOC
+    timestamps** (below). Replayed on scans 32/33/34/37: exactly `num`
+    per line in all four, where scan 33 had recorded 56 events from 47
+    distinct frames under the old estimate.
+  - **The primary stream's x is `<motor>_centre`**, a soft `Signal`
+    written per event from a `_FrameClock`: CA subscriptions on
+    `cam.array_counter` (stamped at the frame's end — equal to
+    `NDArrayTimeStamp` to 0.2 ms) and the motor readback, so the centre is
+    `np.interp(t_end − exposure/2)` on one clock (`frame_centre_position`).
+    It replaced a fixed counting-delay guess: the raw readback in an event
+    is the position when the event was *written*, measured 17–54 ms after
+    the exposure ended (±20–50 ms), so the primary stream used to plot
+    against roughly `motor_end`. Events are triggered by
+    `hdf1.array_counter`, whose value is the frame's counter (both reset
+    at stage) — a missed update is filled in, falling back to the HDF
+    stamp less `_HDF_STAMP_LAG_S`. A frame waits up to `_MOTOR_WAIT_S` for
+    a motor update past its centre, then holds (a motor at rest posts
+    nothing). The raw readback is still read, but **demoted from hinted
+    for the scan** (`extra_devices_wrapper`) and left out of
+    `hints["detectors"]`, or BEC and `cen()` would treat it as a detector.
+    `md["fly_axis_fields"] = {"psic_phi_centre": "psic_phi"}` is what
+    `center_maximum._get_positioner` and the Scan plot's Go-to buttons
+    follow to move the motor rather than the soft signal. Stats in an
+    event are still the newest frame's (older frames' totals are gone).
+    **`flyscan_analysis` uses the monitor stream's event `time`** — when
+    the update *arrived*, median 5.5 ms and up to ~30 ms after its IOC
+    timestamp — so `/entry/frame_positions` lags the live centre by
+    ~0.001–0.004 (up to 0.018) at 0.2/s. Not changed.
+    The image file still holds every frame (~4–6 extra per line: parked,
+    accelerating, stopping; ~9 on line 0, which also times the period).
+  - **`/entry/frame_positions`** gives those a position too: one row per
+    image frame (`frame_index`, `timestamp`, `line`, the fly axis named by
+    its data key — `cryo_x` at the exposure centre, `cryo_x_start`/
+    `cryo_x_end` at its ends — the step axis likewise, `cryo_y`, grids only,
+    and `in_scan`), written by the background writer and the repair tool via
+    `frame_positions_from_run()` + `write_frame_positions()`. Interpolation
+    is per line as in the pairing, holding the nearest sample outside the
+    motor stream (a motor at rest). `frame_positions(master_file)` (in the
+    session namespace) reads the group, or computes it with no catalog from
+    the master file alone — `_MasterRun` duck-types a run from the NeXus
+    writer's `/entry/instrument/bluesky/{metadata,streams}` — so scans
+    taken before the group existed work too.
+  - **Speed is `|Δ| / ((N−1)·T)`**, not 3-ID-C's `N·T`, so N frames are
+    one step apart.
+  - **The real frame period is measured** (`measure_frame_period`, IOC
+    timestamps of `cam.array_counter`, first line only) before launch and
+    the speed recomputed: **the Lambda ignores AcquirePeriod** and runs at
+    exposure + ~1 ms (0.095 s gave 0.0960 s). Recorded per line as
+    `fly_line_period`, which the pairing uses.
+  - **`.BDST` is zeroed for the scan** (restored by the cleanup with
+    `.VELO`; `keep_backlash=True` opts out). The motor record splits every
+    move into a main move to BDST short of the target plus a BDST move at
+    `BVEL`, which on phi (BDST −0.2, BVEL 0.4) put a pause and a jump to
+    double speed 0.2° before the run-out — *inside* the range — and an extra
+    0.4° on run-ups from the wrong side. It looked like readback-timestamp
+    jitter; a straight-line fit "fixed" it wrongly and was reverted.
+  - **`taxi_allowance` defaults to `RUNUP_PERIODS` (2) frame periods of
+    travel**, not a fixed 0.5 EGU (2.5 s of dead time per end at 0.2°/s).
+    The first line's run-up starts **before staging** (~2.5 s on the
+    Lambda), so they overlap.
+  - **The cam stops one frame's travel past `p_end`** (capped below the
+    run-out), not at it — stopping at `p_end` aborted the frame that started
+    just before it, so every line lost its last two frames.
+  - **`_wait_cam_idle` before each arm**: `acquire_busy` drops before
+    `DetectorState` leaves `Aborting`, and the third line of a snake grid
+    (whose run-up is tiny) was refused. `Aborting`/`Aborted` are no longer
+    treated as arm failures, since they can be the previous line's leftovers.
+  - **The speed is planned from the frame time the detector will really
+    run at** (`frame_time()`: exposure + `Lambda250kDetector.READOUT_TIME`,
+    1 ms), in `flyscan_preview` and in the plan's pre-check alike, so a
+    scan the motor cannot do is refused before the run-up rather than after
+    it; the measured period still overrides. `fly_limits()` turns the
+    `.VBAS`/`.VELO` bracket into the allowed period range for the chosen
+    frames and the allowed frame range for the chosen period; the Scan tab
+    shows both (even when refusing, which is when they are wanted) with a
+    **Use fastest** button, and an MCP refusal appends them.
+  - Each line's pairing window ends at its own `fly_line_t_end`
+    (+0.25 s), so a following run-up that sweeps back through the range
+    cannot widen it.
+  Tests: `src/id6_b/tests/test_flyscan_analysis.py`.
 
 - **`center_maximum.py`** — `cen`, `com`, `maxi`, `mini` (plus POLAR's `cen2`/`maxi2`/`mini2` aliases): move one positioner onto a feature of the **last** scan, so the alignment loop is a plan rather than a copy-and-paste of the number BEC printed:
 
@@ -807,6 +1448,19 @@ bootstrap in a Jupyter kernel, so the plain IPython workflow is untouched.
   monitor). **GUI only** — the plain IPython workflow and the queue server never
   see this module and still prompt.
 
+  **`EXPERIMENT` is a seed, not the answer: the previous session wins.**
+  `load_session_state()` is read first and `SAMPLE`/`FILE_BASE_NAME` are the
+  fallback for whatever it does not supply, so restarting the GUI comes back
+  up on the sample and base name that were in force — the reason the
+  persistence in `experiment_utils.py` exists. What was restored is printed,
+  so an inherited sample is never silently in force. `AUTO_SETUP:
+  RESTORE_PREVIOUS: false` pins the session to `iconfig.yml` instead, for a
+  station that wants the same starting point every time. `BASE_PATH` is
+  always `iconfig.yml`'s (or the launch directory) — it is not restored, for
+  the reason given under `experiment_utils.py`. The read is wrapped: an
+  unreadable state file falls back to the configured defaults rather than
+  costing the rest of the auto-setup.
+
   `COUNTERS` takes **either channel names or the row indices** `counters()`
   prints. Names are the documented preference: a renamed channel fails loudly
   and lists what is available, while a row index that has shifted — one more
@@ -888,6 +1542,16 @@ bootstrap in a Jupyter kernel, so the plain IPython workflow is untouched.
   `_rebuild_grid()` recomputes the whole mesh from history when the monitor or
   the displayed channel changes. Picking the displayed channel *as* the monitor
   moves the image to another channel rather than showing a field of ones.
+
+  **A reading off the declared mesh is dropped, not clamped into the edge
+  cell.** `_grid_indices` grants half a cell of slack at each edge — which is
+  what `round()` already does, and enough for ordinary motor error — and
+  returns `None` beyond it; `_update_status` then says how many points fell
+  outside. The old version clamped, which is what made a run whose `extents`
+  disagreed with its readbacks draw *one* filled square and say nothing. See
+  `rel_grid_scan` under `plans/local_scans.py` for the disagreement that
+  caused: with the plan fixed this path should now never fire, and if it does,
+  something upstream is wrong and the status line is where it shows.
 
   Two related colourbar defects were fixed while adding this. `_on_start` used
   to call `_reset_state()` — which nulls `_colorbar` — before the removal
@@ -1032,6 +1696,51 @@ bootstrap in a Jupyter kernel, so the plain IPython workflow is untouched.
   left-aligned `QLabel` drifts ~200 px from the field it names; the label
   columns get stretch 0, the axis combo and a trailing filler column take the
   slack, and the numeric boxes are capped at `VALUE_WIDTH`.
+
+  **The Shutters group** sits between the counting settings and the command
+  preview: two live indicators, the bypass check box, the settle time and an
+  Apply. It is on this tab because it decides whether the Scan button below it
+  produces a scan or a hold.
+
+  ```
+  Shutters
+    A station: ● closed     B station: ● open
+    [x] Hold scans while a shutter is closed    Settle [5] s   [Apply]
+    status line
+  ```
+
+  **Two independent data paths, and the split is the whole point.**
+
+  - **The settings** go through `BaseTab.request({SHUTTER_KEY:
+    f"_gui_shutter_set({values!r})"})` — a polled *expression*, not
+    `execute_once()`, so a refusal comes back and cannot read as success.
+    Apply is gated on kernel idle (arming mid-scan would change what a scan
+    already under way does), the fields are filled **once** via
+    `_shutter_loaded`, and `available: False` does not latch that flag while
+    an `error` does. Every one of those four conventions is the Detectors
+    tab's, deliberately — see `_show_pva` / `_apply_pva`.
+  - **The two indicators are read directly over Channel Access in the GUI
+    process** (`from epics import PV`, cached by name, `pv.get(timeout=0.2)`)
+    on their own 1 s `QTimer`, using the PV names `_gui_shutter_state()`
+    returns in `state["pvs"]`. This is not a stylistic choice: when a scan is
+    *held* the kernel is busy, `user_expressions` stop being evaluated, and a
+    kernel-polled indicator would freeze at exactly the moment the operator
+    needs it. No `epics`, no PV name or a dead PV shows `● unknown` rather
+    than raising, the way the HKL tab's progress bar degrades.
+
+  `_set_light` reads the value **numerically**, with the polarity trap named
+  in a comment: `get(as_string=True)` would give `"ON"`/`"OFF"` and
+  `bool("OFF")` is `True`, so the colours would invert.
+
+  **The status line reports what is in force, not what is on screen** — the
+  check box is filled once and then left alone, so a `shutter_suspend.enabled
+  = False` typed in the console shows up there rather than by silently
+  re-ticking a box someone is in the middle of setting.
+
+  The caption states the limitation plainly, because an operator finding a
+  stuck scan and a disabled Apply with no explanation is the bad outcome:
+  *the bypass applies to the next scan, not to one already held; to release a
+  scan that is holding, open the shutters or press Ctrl-C in the console.*
 - **`scancode.py`** — the argument-order rule, in one place because both the
   Scan tab (runs it now) and the Macro tab (writes it into a plan) need it and
   getting it wrong is silent: `ascan`/`lup` take `motor, start, stop, ..., num,
@@ -1049,7 +1758,10 @@ bootstrap in a Jupyter kernel, so the plain IPython workflow is untouched.
   is running. Everything it calls is already in the session namespace: the
   `local_scans` plans (`startup.py:141`) and `bps` (`startup.py:110`); the
   generated `import bluesky.plan_stubs as bps` is there so a saved file also
-  works under `%run`.
+  imports cleanly on its own. Load a saved macro from the console with
+  **`%run -i macros/<file>.py`**: `-i` runs it in the session namespace, so the
+  plans, devices and `bps` are all available without imports — plain `%run`
+  starts from an empty namespace and the macro's names do not resolve.
 
   Seven components — Loop, Set value, Wait, Scan, **Go to peak**, Print, Code.
   **Every numeric
@@ -1407,6 +2119,13 @@ def align():
   latches `_atten_loaded`, since the former can arrive before the session is
   up and would otherwise stop the fields ever being populated.
 
+  **"After a scan" is an editable combo**, offering `closed` / `min` / `keep`
+  with a transmission typeable in their place. Editable rather than a fixed
+  list because the fourth option is a number, and the value goes to the
+  kernel **raw**: `attenuation_setup` parses all four spellings, so the tab,
+  the console and an MCP client cannot drift, and anything else comes back
+  through the existing `ValueError` branch as a sentence.
+
   Below it sits the **PVA streaming cache** group — armed flag, file-name
   format, stop delay, the `~` abbreviation, the next file that will be written
   and a **live readback of the three PVs** — on the same Apply-when-idle rule,
@@ -1511,6 +2230,22 @@ def align():
   GUI's Apply fires *inside* the `user_expressions` evaluation and so carries
   the poller's `msg_id` as parent — `_drain_iopub` filters it out. Invisible
   from the tab, still useful from the console.
+
+- **`shutter_bridge.py`** — `SHUTTER_HELPERS_CODE`, the kernel-side
+  `_gui_shutter_state()` / `_gui_shutter_set()` behind the Scan tab's
+  *Shutters* group, appended to the bootstrap cell next to the PVA string. Its
+  own module for the reason `pva_bridge.py` is one. Everything routes through
+  `suspenders.shutter_suspenders.shutter_suspend_setup`, so the GUI is held to
+  exactly the rules the console is and there is no second copy of them.
+
+  **The state carries the two PV names out to the GUI process** (`pvs`), the
+  `real_pvs` trick from `hkl_bridge.py`. That is the handoff to the half this
+  helper cannot answer: while a scan is *held* the kernel is busy and
+  `user_expressions` stop being evaluated, which is precisely when the shutter
+  readings matter most, so the tab reads them itself over Channel Access.
+  Each PV read here is guarded separately and reported as `None` on failure —
+  a shutter IOC that is down must leave the rest of the tab working, and "not
+  known to be open" is not the same as "open".
 
 - **`spec_bridge.py`** — `SPEC_HELPERS_CODE`, the kernel-side helpers behind the
   Session tab's *New data file* group, appended to the bootstrap cell next to
@@ -1626,15 +2361,140 @@ def align():
     sequence past 1000 items, which reaches the GUI as an `Ellipsis` and
     raises inside Qt.
 
+- **`beam_bridge.py` + `tabs/beam.py`** — `BeamControlTab`, the *Beam control*
+  tab: beam-conditioning things you switch rather than scan. One group per
+  thing, so the double-bounce mirror and whatever follows are added by
+  writing another `_build_*_group()` and appending it in `_build()` — nothing
+  else changes.
+
+  Today it is beam-position feedback: a **Requested** light (the flag,
+  `6idb1:userCalc1.A`), an **Actually running** light (the Feedback Calc's
+  output), the calc expression spelled out, and two buttons. When the flag is
+  set but the output is 0 it says so in as many words — that pairing is the
+  whole reason both lights are there.
+
+  **This is the one tab that writes over Channel Access from the GUI
+  process.** Every other tab reaches the hardware through the kernel; this
+  one reads *and* writes `epics.PV` directly, using the PV names
+  `_gui_beam_state()` hands out (the `real_pvs` trick from `hkl_bridge.py`).
+  The reason is the same one behind the Scan tab's shutter lights, carried
+  one step further: while a scan is running the kernel is busy and
+  `user_expressions` stop being evaluated, and a feedback switch that goes
+  dead exactly when the beam starts misbehaving is missing at the one moment
+  it is wanted.
+
+  The cost is real and worth stating: a click here does **not** appear in the
+  console history or the transcript. `feedback_on()` / `feedback_off()` are
+  the route that does, and they do the identical put. If the trade ever looks
+  wrong, routing the buttons through `run_in_console()` is a two-line change
+  in `_set()` — at the price of the buttons being dead during a scan.
+
+  The buttons are disabled until the first poll supplies the PV names, since
+  enabled buttons that can only answer "cannot reach the PV" are worse than
+  disabled ones.
+
+  The tab's second group is the **double mirror**: a strip block per mirror
+  (one row each — name, editable nominal position, a narrow *Move*), a
+  tracking check box with the height offset, and a pitch/height block with
+  **one row per mirror** plus a readout of where both are now against where
+  mirror2 *would* go for mirror1's present position. Backed by
+  `gui/mirror_bridge.py`.
+
+  **Mirror1's bender** (`mirr1.bender`) is a plain motor and gets its own
+  row under the pitch block, as a **tweak**: the box is how far each press
+  moves, and ▲ Up / ▼ Down emit `RE(bps.mvr(mirr1.bender, ±step))`. The
+  typed number is taken as a *magnitude* — the button chooses the sign, so a
+  negative in the box cannot make Down go up. The guard is against
+  `readback + step`, refused in the tab as well as by the motor because
+  ophyd's `LimitError` names the *setpoint signal* rather than the axis and
+  reads as an internal error; the message shows the arithmetic
+  (`-9250.43 +9300 = 49.57, outside …`) rather than only the verdict. Note `_gui_mirror_axis_info` tries `readback` *then* `user_readback`
+  — the mirror pseudo-axes are `PVPositioner`s and the bender is an
+  `EpicsMotor`, and they spell it differently.
+
+  **The B-station shutter has its own group at the top of the tab**: a closed
+  light, a search light and Open / Close. It emits `open_b_shutter()` and
+  `close_b_shutter()` **bare, not wrapped in `RE()`** — they are functions
+  that lift the shutter hold around their own `RE()` call, which cannot be
+  done from inside a plan (see `plans/shutter_plans.py`). Both are gated on
+  kernel idle, and the caption says opening waits for the hutch search.
+  `_set_light` grew an `invert` flag for the closed light, whose 1 is the
+  *bad* state, so green means "good" on every indicator in this tab rather
+  than "PV is high".
+
+  **The typed target boxes are remembered between sessions** — mirror1's and
+  mirror2's angle and height, and the bender step — in
+  `QSettings("APS", "id6b-gui")` under `beam/*`, saved on `editingFinished`
+  so it is one write per edit rather than one per keystroke. Text only:
+  nothing moves until a button is pressed, so a value left over from
+  yesterday is a convenience rather than a hazard. The **strip positions are
+  deliberately not** among them — those are calibration, go through the
+  kernel, and are remembered by `plans/mirrors.py` so the console shares
+  them; keeping the two kinds of memory apart is what stops a GUI-only value
+  from disagreeing with what is actually in force.
+
+  **Mirror2's row is dimmed while tracking is on**, since its position is
+  then whatever mirror1 makes it, and a live box beside a ticked tracking
+  check box would be a value about to be overwritten by the next mirror1
+  move. The dimming is re-applied from the check box's own `toggled` signal
+  as well as from the poll, and `_move_mirror2_y` refuses anyway if it is
+  somehow reached — a disabled widget still takes a synthetic `click()`, the
+  trap `tabs/status.py` documents for its scan-number indicator.
+
+  **Its moves go back through the console**, unlike the feedback buttons
+  above them: `RE(mirror_strip(...))` / `RE(mirror_y(...))` via
+  `run_in_console()`, gated on kernel idle. A mirror is a motor, and motion
+  belongs on the session RunEngine where it is logged, interruptible and in
+  the history — the HKL tab's Move rule. The split inside one tab is
+  deliberate: a feedback flag is a switch you may need mid-scan, a mirror is
+  not.
+
+  Strip rows are built from the kernel's table the first time it arrives, so
+  the names and how many there are stay the plans module's business; the
+  value boxes are filled once (`_mirror_loaded`) and then left alone, the
+  Detectors tab's rule. Positions come over Channel Access on the same 1 s
+  timer as the feedback lights.
+
+- **`tracking_bridge.py`** — `TRACKING_HELPERS_CODE`, the kernel-side
+  helpers for energy tracking, shared by two tabs: `_gui_undulator_state/set`
+  behind the Beam control tab's **Undulator energy tracking** group (tracking
+  flag and `energy_offset` per undulator, found through
+  `energy.trackable_devices` so a re-enabled `ds` appears unedited), and
+  `_gui_analyzer_state/set` behind the Detectors tab's **Polarization
+  analyzer energy tracking** group (between the extras and attenuation
+  groups: tracking, d-spacing, crystal, the three angles and the Bragg
+  target at the present energy). The analyzer goes through
+  `analyzer_setup`, so the console's rules hold (no tracking without a
+  d-spacing). Both flags are soft signals in the kernel — there is no PV —
+  so both groups are polled (`beam_undulator`, `detector_analyzer` in
+  `KERNEL_EXPRESSIONS`), follow the kernel via `follow_kernel`, and Apply
+  only when the kernel is idle, since flipping tracking mid-scan would
+  change an energy scan already running.
 - **`tabs/devices.py`** — `DevicesTab`, a sortable/filterable table of
-  `oregistry.root_devices` (name, class, prefix, labels, connected). Uses
-  root devices, not `all_devices`, which also contains every sub-component
-  (~1800 entries). Fetched on demand via `BaseTab.request()` →
-  `StatusPoller.request_once()`, which merges one-off expressions into the next
-  idle poll instead of opening a second reader on the shell channel. The
-  per-device `connected` probe needs a `try`, which `user_expressions` cannot
-  express, so it calls `_gui_device_table()` — installed in the kernel by
-  `kernel.HELPERS_CODE` as part of the bootstrap cell.
+  `oregistry.root_devices` (name, class, prefix, labels, connected,
+  **baseline**). Uses root devices, not `all_devices`, which also contains
+  every sub-component (~1800 entries). Fetched on demand via
+  `BaseTab.request()` → `StatusPoller.request_once()`, which merges one-off
+  expressions into the next idle poll instead of opening a second reader on
+  the shell channel. The per-device `connected` probe needs a `try`, which
+  `user_expressions` cannot express, so it calls `_gui_device_table()` —
+  installed in the kernel by `kernel.HELPERS_CODE` as part of the bootstrap
+  cell. Its sixth field is membership of `sd.baseline` (by `id()`, `None`
+  when there is no `sd`); a labelled device that is not in it shows a red
+  **OUT** — the device `connect_devices()` left out at startup. The tab
+  unpacks rows padded to six, so a kernel started before the column existed
+  still works; the Macro tab reads only `row[0]`.
+
+  **Connect** / **Remove from baseline** act on the selected rows (extended
+  selection; hidden rows excluded) by sending
+  `connect_device('a'); connect_device('b')` / `remove_device(...)` through
+  `run_in_console()` — in the history and transcript, and with no second copy
+  of the rules in the GUI. Gated on kernel idle, since `sd.baseline` is read
+  at run open *and* close and changing it mid-scan would make the two
+  disagree; disabled buttons carry the reason in their tooltip. The table is
+  re-read by a self-re-arming `QTimer` (`_reload_after_console`, the
+  `HklTab` rule), because a quick command produces no busy→idle edge for the
+  1 Hz poller to see.
 - **`transcript.py`** — `ConsoleTranscript`, which appends the console's traffic
   to a plain text file. The console is the record of what was done to the
   instrument and none of it survives on its own: qtconsole trims its scrollback,
@@ -1681,15 +2541,19 @@ def align():
   - **It goes through the console**, not `execute_once()`. It changes what
     every later run's start document records, which belongs in the history and
     the transcript.
-  - **A caption says both keys are rewritten at every session start**, because
-    nothing on screen would otherwise reveal it and the loss is silent:
-    `apsbits`' `init_RE` loads the stored `RE.md` and *then* does
-    `RE.md.update(re_metadata(...))` and `RE.md.update(DEFAULT_METADATA)`
-    (`run_engine_init.py:110-112`), so `iconfig.yml`'s `RUN_ENGINE:
-    DEFAULT_METADATA:` wins for `proposal_id` and `re_metadata()` recomputes
-    `login_id` as `getpass.getuser()@socket.gethostname()`
-    (`apsbits/utils/metadata.py:81`). This group is for the current session;
-    `iconfig.yml` is for good.
+  - **A caption says which of the two keys lasts**, because nothing on screen
+    would otherwise reveal it and the asymmetry is not guessable.
+    `proposal_id` **survives a restart** — it is stored in `RE.md` and seeded
+    from `RUN_ENGINE: INITIAL_METADATA:` only when there is nothing stored
+    (startup step 2), so what is typed here is what the next session opens
+    with. `login_id` does **not**: `apsbits`' `init_RE` does
+    `RE.md.update(re_metadata(...))` after loading the stored dict
+    (`run_engine_init.py:110-112`), and `re_metadata()` recomputes it as
+    `getpass.getuser()@socket.gethostname()`
+    (`apsbits/utils/metadata.py:81`), so only `iconfig.yml` changes that one
+    for good. Anything left in `DEFAULT_METADATA:` behaves the old way — it
+    is reapplied over the stored value at every start, which is why
+    `proposal_id` had to be moved out of it.
   - **The Session group is the read-back**, and it lags: `StoredDict` flushes
     from a background thread with `delay=5`, so the row follows a few seconds
     later. The status line says so rather than leaving the delay to look like
@@ -1848,6 +2712,47 @@ def align():
   killed a live session that way through `QComboBox.addItems`; losing an
   experiment to a display bug in one tab is far too high a price, so the
   failing tab is named in the status bar and the rest still update.
+
+**Settings widgets follow the kernel: `BaseTab.follow_kernel()`.** The
+settings groups used to fill their boxes from the kernel *once*
+(`_pva_loaded`, `_atten_loaded`, `_shutter_loaded`, `_mirror_loaded`) so the
+1 Hz poll could not pull text out from under someone typing. The cost only
+became visible once MCP clients could change the same settings: a cache armed
+by an LLM left the **Arm PVA streaming** box unticked, and the same held for
+attenuation, the shutter hold and the mirror settings.
+
+`follow_kernel(key, widget, value)` compares against **the kernel's previous
+answer**, not against the widget. An unchanged answer touches nothing, so
+local edits still survive the poll; a changed one is somebody else's doing
+and is shown. A focused widget is skipped *and not recorded*, so the change
+lands on a later poll once the box is no longer being edited rather than
+mid-keystroke. `forget_kernel_echo()` drops the memory after an Apply, where
+the kernel's reply is the authority on what it actually accepted.
+
+**But a widget can only follow state that is actually fetched**, and that was
+the bigger half of the bug. `detector_attenuation` and `detector_pva` were
+not polled at all — only each tab's `refresh()` asked for them — so nothing
+short of the Reload button could move them. They are in `KERNEL_EXPRESSIONS`
+now, along with `scan_shutter` and `detector_extras`.
+
+**An idle edge is not a substitute.** An MCP op goes busy→idle inside one
+poll interval, so the 1 Hz poller never observes the busy and no tab ever
+sees an edge to react to. Edge-triggered refresh catches a console command
+and misses an MCP client entirely; only polling catches both.
+
+**`_gui_atten_state(with_channels=False)` is what makes polling it
+affordable.** The channel lists walk every signal of every selected detector
+— thousands on an area detector — so the poll asks for the settings alone and
+the Reload button asks for the full thing. A reply without those keys must
+leave the combo contents alone rather than emptying them, which
+`_show_attenuation` now checks for explicitly.
+
+**List-shaped state is watched by signature.** `DetectorsTab` compares the
+polled extras list against the last one and rebuilds its tree only when it
+actually moved — rebuilding on every poll, or on every idle edge, would throw
+away an unapplied Kind selection. `HklTab` refreshes on the busy→idle edge,
+which is enough there because its own actions and console commands are what
+change an orientation.
 
 **Adding a tab:** subclass `BaseTab`, set `title`, override the hooks you need,
 add the class to `TABS` in `app.py`. The window wires the poller signals to
@@ -2105,6 +3010,57 @@ Four layers, split so the middle two are testable before the SDK exists:
   ever looks wrong, moving it behind the gate is one edit: change its entry
   in `_gui_mcp_ops()` to a `_gui_mcp_request_*` wrapper.
 
+  **The two `station_shutters` buttons are denied to `set_signals`**
+  (`_GUI_MCP_SETTABLE_DENY` in `motion.py`). They are writable and are not
+  axes, so the generic rule would have offered them the moment the device
+  grew them — handing a client a way to press a beam-shutter button with
+  neither the guaranteed release nor (for the open one) the search wait,
+  behind a banner reading "set a signal to 1". Add
+  `open_b_shutter`/`close_b_shutter` ops if a client should be able to ask
+  for these; do not reach them through the generic setter.
+
+  **The GUI's own controls are exposed too**, on the same split: anything
+  that moves hardware is *requested*, anything that is a setting acts at
+  once.
+
+  | Gated (parks for approval) | |
+  |---|---|
+  | `request_mirror_strip(mirror, strip)` | resolved to an absolute `x_avg` before parking |
+  | `request_mirror_y(angle, y_avg, track)` | mirror2's targets computed now, all four axes in one move |
+  | `request_mirror2_y(angle, y_avg)` | warns on the banner if tracking will overwrite it |
+  | `request_bender(step \| position)` | a step is resolved against the readback, so the guard sees the target |
+  | `request_shutter(action)` | `"open"`/`"close"`; the banner says if opening will wait for the search |
+
+  | Immediate (settings) | |
+  |---|---|
+  | `get_feedback` / `set_feedback(on)` | the flag, and whether feedback is actually running |
+  | `get_mirrors` / `set_mirror_settings(values)` | strips, tracking, offset |
+  | `get_pva` / `set_pva(values)` | streaming cache |
+  | `get_shutter_hold` / `set_shutter_hold(values)` | arm, bypass, settle |
+  | `get_extra_devices` / `add_extra_device` / `remove_extra_device` | per-point extras |
+  | `list_hkl_configs` / `load_hkl_config` / `save_hkl_config` | orientation from a file or a previous run |
+
+  Three things about how they are built:
+
+  - **Every mirror operation reduces to an absolute axis move**, resolved at
+    request time. That is not a shortcut — it means they reuse the soft-limit
+    guard, the re-check at approval, the banner and the executor that
+    `request_axes` already has, and the operator approves *numbers* rather
+    than a strip name whose meaning could change between the request and the
+    click.
+  - **The shutter needed a new kind, `"call"`.** `open_b_shutter` and
+    `close_b_shutter` are functions, not plans — they lift the shutter hold
+    around their own `RE()` call — so the executor calls them bare. A `call`
+    has nothing numeric to guard, and `_gui_mcp_check` returns `[]` for it:
+    the banner is the whole protection there.
+  - **The new reads are in `READ_OPS`**, so a model polling them leaves
+    nothing in the console or the transcript.
+
+  `after_scan` is the one setting there that causes a filter move of its own,
+  and it does not change that reasoning: the write happens at the end of a
+  scan the operator already approved, from the same `finalize` that runs
+  there anyway.
+
   Their descriptions carry the gate the same way: that a move **returns before
   it happens**, that the answer is "awaiting approval", that the model should
   poll `get_request_status` and must not re-request in the meantime, and that a
@@ -2230,6 +3186,20 @@ route.
 `In [1]: _gui_mcp_reply = _gui_mcp('{"op": …}')` and the operator's next real
 command reuses that prompt number. Redundant next to the `[LLM]` line, but it is
 the exact bytes that were sent.
+
+## User manual (`docs/manual/`)
+
+`6idb_bluesky_manual.md` is the user manual: every GUI tab paired with the
+console commands that do the same, every device, and the setup commands. It
+is written to be read by an LLM answering users' questions, so its command
+names must match the code exactly — **update it when a user-facing command,
+device or tab changes**. `6idb_bluesky_manual.html` is generated from it
+(searchable, contents sidebar, light/dark): run
+`python docs/manual/build_html.py` after editing; the page layout, CSS and
+search script are in `template.html`. No Markdown package is needed.
+The build also writes `6idb_bluesky_manual.artifact.html`, the same page
+without its `<!doctype>`/`<html>`/`<head>`/`<body>` tags, which is the form
+the claude.ai artifact host wants (it supplies that wrapper itself).
 
 ## Code Style
 
