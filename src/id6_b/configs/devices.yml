@@ -396,11 +396,15 @@ apstools.devices.SimulatedApsPssShutterWithStatus:
 - name: shutter
   labels: [ "shutters", "baseline" ]
 
-hklpy2.creator:
+# hklpy2.creator plus _TargetsFollowMotorsMixin (devices/diffractometer.py), so
+# a scan of psic_sim.h holds k and l where the motors are.
+id6_b.devices.diffractometer.sim_creator:
 - name: psic_sim
   geometry: E6C
   labels: [ "diffractometer", "hklpy2" ]
   reals: [ "mu", "eta", "chi", "phi", "nu", "delta" ]  # simulator
+
+hklpy2.creator:
 - name: psic
   geometry: E6C
   labels: [ "diffractometer", "hklpy2" ]

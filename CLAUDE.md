@@ -93,7 +93,8 @@ Key device groups currently active:
 | `id6_b.devices.pva_streaming.PvaStreamControl` | PVA streaming cache control (flag + file name + directory) | `pva_stream` |
 | `id6_b.devices.hkl_pvs.HklConversionPVs` | HKL-conversion PVs (UB matrix, detector centre/distance, axis directions); `"baseline"` | `hkl_pvs` |
 | `id6_b.devices.keithley.Keithley2400` | Keithley 2400 source meter | `keithley2400` |
-| `hklpy2.creator` | E6C diffractometers (hkl, psi, q2 engines); real diffractometers use `EpicsMonochromatorRO` beam | `psic_sim`, `psic`, `psic_psi`, `psic_q` |
+| `id6_b.devices.diffractometer.sim_creator` | Simulated E6C — `hklpy2.creator` plus `_TargetsFollowMotorsMixin` | `psic_sim` |
+| `hklpy2.creator` | E6C diffractometers (hkl, psi, q2 engines); real diffractometers use `EpicsMonochromatorRO` beam | `psic`, `psic_psi`, `psic_q` |
 | `id6_b.devices.lambda_detector.Lambda250kDetector` | Lambda 250K area detector | `lambda250k` |
 | `apstools.devices.SimulatedApsPssShutterWithStatus` | Simulated shutter | `shutter` |
 
@@ -181,6 +182,37 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
   `PixelDirection2`.
 - **`keithley.py`** — `Keithley2400` (prefix `6idb1:K24K:`): `inp` (programmed voltage/current + ranges) and `meas` (sensed voltage/current, `sense_function`) sub-devices, plus `source_function`. Not labeled `"baseline"` — `meas.voltage` reads the EPICS UDF sentinel `9.91e37` whenever the sense function is not voltage. Ported from `bluesky/instrument/devices/keith2400.py`.
 - **`lakeshore_controllers.py`** — `LS340Device` for Lakeshore 340 temperature controller (currently disabled in devices.yml).
+- **`diffractometer.py`** — `PsicDiffractometer` and `sim_creator()` (`psic_sim`,
+  `hklpy2.creator` with the mixin below added to `class_bases`, since
+  `devices.yml` cannot pass a class object). `PsicDiffractometer` gets the
+  mixin through `DiffractometerCoreMixin`; `psic` is covered once
+  `devices.yml` defines it with that class instead of `hklpy2.creator`.
+
+  **`_TargetsFollowMotorsMixin` makes a one-axis hkl move start from where
+  the motors are.** Moving one pseudo axis — `mv(psic.h, 1)`, or each step of
+  `lup(psic.h, …)` — goes through ophyd's `PseudoPositioner.move_single`
+  (`ophyd/pseudopos.py:763`), which fills the *other* pseudo axes from their
+  last commanded **targets**, not their readbacks. Targets change only on a
+  pseudo move, so after the angles are moved any other way (`mv(psic.eta,
+  …)`, `br`/`uan`, the HKL tab's Move and MCP `move_hkl` — both move the six
+  angles — or an energy change) they are stale, and a scan of h silently drags
+  k and l back to them. The *start* was never wrong: `relative_set_wrapper`
+  offsets from `.position`, the readback, since hklpy2 axes are not
+  `Locatable`. Reproduced on the simulator: motors at l = −0.0207, target 0,
+  and every point of the `lup` on h had l = 0.
+
+  Before a single-axis move the mixin replaces each target that differs from
+  the readback by more than `target_tolerance` (1e-4) with the readback, and
+  leaves two cases alone on purpose: **a pseudo move of its own still in
+  progress** (the status of the last `move()` is kept), because in
+  `mv(psic.h, 1, psic.k, 2)` the second `set` arrives while h is still at its
+  old readback and h's target is the right value; and **a target within
+  tolerance**, because re-reading k and l at every scan step would
+  random-walk them by the motor resolution instead of holding them. A
+  failing readback (disconnected motor) logs a warning and keeps the targets.
+  Tests: `src/id6_b/tests/test_pseudo_targets.py`. In a session started
+  before the fix, `for ax in (psic.h, psic.k, psic.l): ax.sync()` clears the
+  targets by hand.
 - **`lambda_detector.py`** — `Lambda250kDetector` area detector with HDF5, ROI (1–4), and stats (1–5) plugins. **Enabled** in `devices.yml` with labels `["detector", "detectors"]` (no `"baseline"` — area detectors require `stage()` before reading and must not be in the baseline stream). Implements the `CountersClass` interface: `plot_options` returns `["Stats1"…"Stats5"]`; `select_plot(channels)` sets `Kind.hinted` on selected stats; `plot_signals` maps those names to the `statsN.total` signals for the GUI's Detectors tab. Call `configure_lambda(lambda250k)` after enabling to wire up ROI/stats ports and set default kinds.
 
   **`stats5` is the whole frame; `stats1`–`stats4` are not.** `configure_lambda`
@@ -217,7 +249,7 @@ The `sl1`–`sl3` entries show the per-axis `class:` hook of `mb_creator`: the f
     pv_energy: "BraggERdbkAO"       # → 6ida1:BraggERdbkAO  (keV readback)
     pv_wavelength: "BraggLambdaRdbkAO"  # → 6ida1:BraggLambdaRdbkAO  (Å readback)
   ```
-  The simulated diffractometer (`psic_sim`) has no `beam_kwargs` and uses the default `WavelengthXray` soft signal.
+  The simulated diffractometer (`psic_sim`, via `id6_b.devices.diffractometer.sim_creator`) has no `beam_kwargs` and uses the default `WavelengthXray` soft signal.
 - **`devices_aps_only.yml`** — `ApsMachineParametersDevice` (name `aps`), only loaded on APS subnet. Label is `"aps_machine"` (not `"baseline"`) because `ApsCycleComputedRO.get()` raises `UnboundLocalError` when APS cycle data is unavailable — a known apstools bug. Restore `"baseline"` once fixed upstream.
 
 ### Utilities (`src/id6_b/utils/`)
